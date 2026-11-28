@@ -1,6 +1,16 @@
-# Optional Filen Rust CLI
+# Bundled Filen Rust CLI
 
-The setup script builds `0.3.1-menubar.3` from Filen's [0.3.1 source commit](https://github.com/FilenCloudDienste/filen-rs/tree/b38214667fe5b998e7267e050c5ed21b367bc5ff), distributed under AGPL-3.0. The archive SHA-256, Rust bootstrap hashes and upstream nightly toolchain are pinned in [the setup script](../../scripts/setup-rust-cli.sh). The script applies [the source patch](menubar.patch), builds against [the reviewed workspace lock](Cargo.lock) with `--locked`, checks the binary's version and installs it by atomic rename. The versioned installation directory and CLI version probe distinguish this build from the upstream release. The optional helper is built locally and is separate from the classic helper shipped in the application packages.
+Apple silicon and Linux x86_64 packages include Filen CLI `0.3.1-menubar.3` alongside the classic helper. Filen publishes the [upstream Rust CLI](https://github.com/FilenCloudDienste/filen-rs/tree/b38214667fe5b998e7267e050c5ed21b367bc5ff) under the GNU Affero General Public License, version 3. Filen Menubar modified Filen’s upstream 0.3.1 source on 2026-11-28 to add the migration safeguards and dependency updates described below. The source archive includes the upstream revision in `source.sh`, the menubar changes in `menubar.patch` and the exact dependency versions in `filen-rs/Cargo.lock`. The application package includes the AGPL text and native dependency notices in `licenses/filen-cli-rs/`.
+
+The [application release downloads](https://github.com/philippgerard/filen-menubar/releases) include a corresponding source archive beside each installer. Choose `filen-rust-cli-0.3.1-menubar.3-<target>-source.tar.gz` for your platform. Extract it and run the following commands from its top-level directory.
+
+```bash
+source source.sh
+rustup toolchain install "$nightly" --profile minimal
+bash rebuild-source.sh
+```
+
+The archive includes the patched Filen workspace, original dependency sources and build instructions for an offline Cargo build. The output is `filen-rs/target/<target>/release/filen-cli`.
 
 The SDK uses SQLite for its persistent cache. The patch updates the three workspace manifests that must agree on SQLite to use rusqlite 0.41 and a patched bundled SQLite. The lock updates rkyv, url, crossbeam-epoch, anyhow, rustix, event-listener, memmap2, cookie, quinn-proto and quinn-udp. The lock uses spin 0.9.9 because 0.9.8 was yanked. The two Quinn crates and cookie also appear in the upstream workspace lock outside the macOS CLI's active dependency tree. The local and CI `npm run check` gate audits the workspace lock against RustSec. A second pass checks crates.io advisories for the same names and versions as the pinned Git dependencies. Both passes fail on vulnerabilities and unsoundness advisories. The full lock scan also rejects yanked registry releases. Maintenance notices remain visible. See the [SQLite advisory](https://rustsec.org/advisories/RUSTSEC-2026-0459.html) and [rkyv advisory](https://rustsec.org/advisories/RUSTSEC-2026-0233.html).
 

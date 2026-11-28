@@ -2,6 +2,7 @@ _version: 1
 
 # Menu items
 menu:
+  reinstall_backend: "Reinstall Filen Menubar to restore the bundled backend"
   review_sync: "Review the pair in the Rust CLI"
   status: "Status: %{status}"
   up_to_date: "All files synced"

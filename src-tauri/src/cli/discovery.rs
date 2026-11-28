@@ -1,4 +1,4 @@
-//! Runtime selection for the bundled classic CLI and the optional Rust CLI.
+//! Runtime selection for the bundled Classic and Rust CLIs.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -48,15 +48,6 @@ impl FilenCliRuntime {
             entrypoint: None,
             data_dir,
         }
-    }
-
-    pub fn rust_beta_command() -> Option<PathBuf> {
-        Some(
-            dirs::data_local_dir()?
-                .join("filen-menubar/backends")
-                .join(RUST_CLI_VERSION.trim())
-                .join("filen-cli"),
-        )
     }
 
     pub fn is_rust_beta(&self) -> bool {

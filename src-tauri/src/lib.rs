@@ -285,58 +285,58 @@ async fn status_update_loop(
     }
 }
 
+fn bundled_program(
+    _app: &tauri::App,
+    backend: CliBackend,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    #[cfg(debug_assertions)]
+    {
+        let name = match backend {
+            CliBackend::Classic => "filen-cli-node",
+            CliBackend::Rust => "filen-cli-rs",
+        };
+        let generated = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("generated")
+            .join(name);
+        if generated.is_file() {
+            return Ok(generated);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let name = match backend {
+            CliBackend::Classic => "filen-menubar-cli",
+            CliBackend::Rust => "filen-cli-rs",
+        };
+        Ok(std::env::current_exe()?
+            .parent()
+            .and_then(std::path::Path::parent)
+            .ok_or_else(|| std::io::Error::other("app executable has no Contents directory"))?
+            .join("Helpers")
+            .join(name))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let resource = match backend {
+            CliBackend::Classic => "filen-cli/node",
+            CliBackend::Rust => "filen-cli/filen-cli-rs",
+        };
+        Ok(_app.path().resolve(resource, BaseDirectory::Resource)?)
+    }
+}
+
 fn selected_runtime(
     app: &tauri::App,
     config: &Config,
 ) -> Result<FilenCliRuntime, Box<dyn std::error::Error>> {
+    let cli_program = bundled_program(app, config.backend)?;
     if config.backend == CliBackend::Rust {
-        let command = FilenCliRuntime::rust_beta_command().ok_or_else(|| {
-            std::io::Error::other("could not determine the Rust CLI installation path")
-        })?;
         return Ok(FilenCliRuntime::rust_beta(
-            command,
+            cli_program,
             config.selected_rust_data_dir()?,
         ));
     }
-    #[cfg(target_os = "macos")]
-    let cli_program = {
-        #[cfg(debug_assertions)]
-        {
-            let development_node = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("generated/filen-cli-node");
-            if development_node.exists() {
-                development_node
-            } else {
-                std::env::current_exe()?
-                    .parent()
-                    .and_then(std::path::Path::parent)
-                    .ok_or_else(|| {
-                        std::io::Error::other("app executable has no Contents directory")
-                    })?
-                    .join("Helpers/filen-menubar-cli")
-            }
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            std::env::current_exe()?
-                .parent()
-                .and_then(std::path::Path::parent)
-                .ok_or_else(|| std::io::Error::other("app executable has no Contents directory"))?
-                .join("Helpers/filen-menubar-cli")
-        }
-    };
-    #[cfg(target_os = "linux")]
-    let cli_program = {
-        #[cfg(debug_assertions)]
-        {
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("generated/filen-cli-node")
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            app.path()
-                .resolve("filen-cli/node", BaseDirectory::Resource)?
-        }
-    };
     let cli_entrypoint = app
         .path()
         .resolve("filen-cli/filen-cli.cjs", BaseDirectory::Resource)?;

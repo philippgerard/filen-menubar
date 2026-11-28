@@ -51,7 +51,10 @@ pub fn get_pending_text(
     if sync_state == SyncState::AttentionRequired {
         return rust_i18n::t!("menu.review_sync").to_string();
     }
-    if matches!(sync_state, SyncState::Error | SyncState::CliNotFound) {
+    if sync_state == SyncState::CliNotFound {
+        return rust_i18n::t!("menu.reinstall_backend").to_string();
+    }
+    if sync_state == SyncState::Error {
         return sync_state.status_text();
     }
 
@@ -208,6 +211,14 @@ mod tests {
         assert_eq!(
             get_pending_text(SyncState::AttentionRequired, 0, 0, None),
             rust_i18n::t!("menu.review_sync").to_string()
+        );
+    }
+
+    #[test]
+    fn missing_backend_suggests_reinstalling_menubar() {
+        assert_eq!(
+            get_pending_text(SyncState::CliNotFound, 0, 0, None),
+            rust_i18n::t!("menu.reinstall_backend").to_string()
         );
     }
 

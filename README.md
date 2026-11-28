@@ -16,7 +16,7 @@ A lightweight, native menubar/system tray application for [Filen.io](https://fil
 - **Cross-platform tray support** - Tauri's native tray on macOS and StatusNotifierItem (SNI) via `ksni` on Linux
 - **Auto-sync** - Optionally start syncing on launch
 - **Bundled sync engine** - Ships a pinned classic CLI patched with the newer Filen sync engine's memory fixes
-- **Optional Rust sync engine** - [Enable the Rust backend](#optional-rust-cli-beta) for a separate pair, or use it with a previously verified main pair
+- **Bundled Rust sync engine (opt-in)** - [Enable the Rust backend](#optional-rust-cli-beta) for a separate pair, or use it with a previously verified main pair
 - **Logout confirmation** - Prevents accidental logout with a confirmation dialog
 - **Update check** - Manually check GitHub for a newer release from the tray menu
 
@@ -67,10 +67,10 @@ to the temporary workspace.
    account limits the files the CLI can access. When using your regular account,
    the selected folder limits the sync plan and the login retains its usual
    account permissions.
-2. Build the pinned helper in the checkout.
+2. From the source checkout, prepare the same helpers used in the application packages.
 
    ```sh
-   bash scripts/setup-rust-cli.sh "$PWD/src-tauri/target/rust-cli-preview/bin"
+   npm run build:backends
    ```
 
 3. When you are ready to test, run the following in a terminal, substituting
@@ -114,24 +114,16 @@ temporary copy on a filesystem with sufficient free space.
 
 ### Optional Rust CLI beta
 
-Classic is the default for new installations and upgrades. To enable Rust,
-use a Menubar build that supports the `backend` setting and the matching
-helper from the same source revision. For a release that predates this setting,
-[build Menubar from source](#building-from-source). The helper installer supports
-Apple silicon macOS and x86_64 Linux.
+Packages built from this revision include both Filen CLIs on Apple silicon
+macOS and x86_64 Linux. Classic is the default for new installations and
+upgrades. Choosing Rust uses the helper shipped with Menubar. End users can
+enable it without a terminal, a compiler, or a separate CLI download.
 
 #### Enable Rust for a test pair
 
-1. From the matching Menubar checkout, install the pinned Filen Rust CLI for
-   your user. Run the installer without an output path so Menubar can find it.
-
-   ```sh
-   bash scripts/setup-rust-cli.sh
-   ```
-
-   The installer downloads the pinned toolchain and prints the installed helper
-   path. It requires Xcode Command Line Tools on macOS, or a C/C++ compiler,
-   CMake, Clang, pkg-config and D-Bus development headers on Linux.
+1. Install a Filen Menubar package that includes the Rust backend. While this
+   feature is in a draft PR, use the unsigned build from a successful PR
+   workflow or [build this revision from source](#building-from-source).
 2. Create a disposable local folder outside your Classic sync folder and a
    disposable remote folder below the Filen drive root, for example
    `/filen-test`. Use a test account or a dedicated folder in your own account.
@@ -158,8 +150,8 @@ Apple silicon macOS and x86_64 Linux.
    `autoStart` controls whether to resume automatically. Choose **Resume Syncing**
    if the tray shows **Paused**.
 5. **Open Local Folder** should open the test folder. After a clean pass the tray
-   shows **Synced**. If it shows **Sync Backend Missing**, rerun step 1 from the
-   checkout that matches your Menubar build, then relaunch.
+   shows **Synced**. If it shows **Sync Backend Missing**, reinstall a package
+   that includes the pinned Rust helper, then relaunch.
 
 The Rust backend uses its own keyring entry, sync database, generated pair file
 and Recent Activity history. The app never imports the classic pair's baseline:
@@ -171,7 +163,7 @@ and `excludeDotFiles`. The Rust CLI adds ignore rules to the test folder's
 The tray reports completed uploads and downloads, transfer progress, and passes
 that need attention. The app never auto-approves held deletions or conflicts.
 To inspect a held pair, pause syncing to release the database lock. Use the
-installed Rust CLI with `--skip-update --config-dir "<directory>" list-sync-conflicts filen-menubar`
+bundled Rust CLI with `--skip-update --config-dir "<directory>" list-sync-conflicts filen-menubar`
 to inspect conflicts or `sync --dry-run` to inspect the proposed operations.
 The directory is `rust-cli` beside Menubar's `config.json`. A dry run registers
 the pair and may update `.filenignore`. Only use it with test data.
@@ -186,13 +178,17 @@ Set `"backend": "rust"` and `"rustUseMainPair": true` to watch the configured
 `localPath` and `remotePath`, including the account root. Omit `rustPair`.
 This setting resumes a completed **Rust** baseline for those exact paths, account
 and sync mode in `rust-cli-main/sync-engine.db` beside the Menubar configuration.
-A Classic v3 database or the temporary preview cannot supply that baseline.
+Menubar has no automatic migration from Classic v3. The read-only preview uses
+a temporary database, so it does not prepare a main pair for sync.
 If this is your first Rust run, use the test-pair instructions above. For a
 migrated main pair, keep a recovery copy and stop the Classic writer before
 checking the final plan. The Rust watcher checks the existing pair and the
 configured local ignore rules on every start.
 
-To reuse an existing Classic login, invoke the installed Rust helper once with
+For CLI commands, the bundled Rust executable is
+`Filen Menubar.app/Contents/Helpers/filen-cli-rs` inside the macOS installation
+or `/usr/lib/Filen Menubar/filen-cli/filen-cli-rs` on Linux.
+To reuse an existing Classic login, invoke this helper once with
 `--skip-update --config-dir "<rust-cli-main>" --no-input --yes --import-classic-login`.
 It saves the session in the OS keyring. With the completed baseline and pair file
 in place, check the plan with
@@ -222,19 +218,21 @@ Release builds currently target Apple silicon and require macOS 13.5 or newer.
 ```bash
 sudo apt update
 sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file \
-  libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+  libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
+  cmake clang pkg-config libdbus-1-dev
 ```
 
 **Linux (Fedora):**
 ```bash
 sudo dnf install webkit2gtk4.1-devel openssl-devel curl wget file \
-  libxdo-devel libappindicator-gtk3-devel librsvg2-devel
+  libxdo-devel libappindicator-gtk3-devel librsvg2-devel \
+  cmake clang gcc-c++ pkgconf-pkg-config dbus-devel
 ```
 
 **Linux (Arch/CachyOS/Manjaro):**
 ```bash
 sudo pacman -S webkit2gtk-4.1 libappindicator-gtk3 librsvg base-devel \
-  curl wget file openssl libxdo
+  curl wget file openssl libxdo cmake clang pkgconf dbus
 ```
 
 > **Note:** The `webkit2gtk-4.1` package is essential - it provides `javascriptcoregtk-4.1` required by Tauri.
@@ -330,7 +328,7 @@ Autostart is not configured by either route. To enable it:
 cp /usr/share/applications/filen-menubar.desktop ~/.config/autostart/
 ```
 
-#### Building from source
+#### Building on Linux from source
 
 Use the install script for a complete from-source installation with autostart:
 
@@ -344,7 +342,7 @@ This will:
 - Install missing distro build dependencies (Bun must already be installed at
   the exact version listed above)
 - Build the application
-- Install the host executable to `/usr/local/bin` and its private sync backend
+- Install the host executable to `/usr/local/bin` and its private sync backends
   under `/usr/local/lib/Filen Menubar/`
 - Create desktop entry and icons
 - Configure autostart on login
@@ -359,7 +357,7 @@ Or build manually:
 ```bash
 # Install build dependencies
 sudo pacman -S webkit2gtk-4.1 base-devel curl wget file openssl libxdo \
-  libappindicator-gtk3 librsvg nodejs npm rust
+  libappindicator-gtk3 librsvg nodejs npm rust cmake clang pkgconf dbus
 
 # Install Bun v1.4.4, then clone and build
 git clone https://github.com/philippgerard/filen-menubar.git
@@ -647,10 +645,11 @@ The `scripts/` directory contains helper scripts for common tasks:
 
 | Script | Description |
 |--------|-------------|
-| `./scripts/build-filen-cli.sh` | Build and verify the pinned bundled backend |
+| `./scripts/build-backends.sh` | Build and stage the pinned Classic and Rust helpers |
 | `./scripts/check-filen-cli-version.sh` | Verify the generated backend version and runtime |
 | `./scripts/check-filen-cli-state-patch.sh` | Verify the isolated state-v3 patch |
-| `./scripts/package-filen-cli-source.sh` | Create the backend corresponding-source archive |
+| `./scripts/package-filen-cli-source.sh` | Create the Classic CLI corresponding-source archive |
+| `./scripts/rust-cli-distribution.sh archive` | Create the Rust CLI corresponding-source archive |
 | `./scripts/install-linux.sh` | Build and install from source on Linux |
 | `./scripts/logs.sh` | Open log folder for current platform |
 
@@ -660,8 +659,8 @@ The `scripts/` directory contains helper scripts for common tasks:
 # Install the pinned JavaScript dependencies
 npm ci
 
-# Build the pinned patched CLI (also runs automatically before checks/builds)
-npm run build:filen-cli
+# Build both pinned backends (also runs automatically before checks/builds)
+npm run build:backends
 
 # Run with info logging
 RUST_LOG=info npm run tauri dev
@@ -683,7 +682,7 @@ Create a reviewed `v*` tag and dispatch the **Release** workflow from `main`
 with its numeric version. The workflow rejects a tag whose commit is not already
 on `main` or whose five app version manifests disagree. It then:
 
-1. Rebuilds and verifies the pinned CLI fork and runs the test suite on macOS
+1. Rebuilds and verifies both pinned CLI backends and runs the test suite on macOS
    and Linux.
 2. Builds a signed and notarized Apple Silicon DMG.
 3. Builds Debian, RPM, and Arch Linux packages.
@@ -730,11 +729,11 @@ src-tauri/
 
 ## License
 
-The Filen Menubar host application is MIT-licensed. The separately executed,
-modified Filen CLI backend is AGPL-3.0-only. Its app-owned Node.js runtime is
-MIT-licensed and carries Node.js's third-party notices. Complete notices and
-corresponding source are included with release artifacts. Bun is used only as a
-pinned build/test tool and is not distributed in the application bundles.
+The Filen Menubar host application uses the MIT license. The bundled Classic
+and Rust Filen CLIs run as separate processes and include their AGPL licenses
+and third-party notices. The Classic CLI also ships an MIT-licensed Node.js
+runtime and its notices. Release assets include corresponding source for both
+CLIs. The build uses Bun as a development tool.
 
 ## Acknowledgments
 

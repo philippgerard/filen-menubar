@@ -5,7 +5,7 @@ import { spawn, spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 
 const repo = fileURLToPath(new URL("../", import.meta.url))
-const helper = path.join(repo, "src-tauri/target/rust-cli-preview/bin/filen-cli")
+const helper = path.join(repo, "src-tauri/generated/filen-cli-rs")
 const pinnedVersion = () => fs.readFileSync(path.join(repo, "third-party/filen-cli-rs/VERSION"), "utf8").trim()
 
 // Retain timestamps for the planner. Never reproduce links (including hard

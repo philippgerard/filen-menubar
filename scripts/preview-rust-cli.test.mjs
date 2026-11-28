@@ -159,9 +159,9 @@ test("a failed plan cleans up and never retries as a sync", async t => {
   assert.deepEqual(fs.readdirSync(f.tempParent), [])
 })
 
-const builtHelper = new URL("../src-tauri/target/rust-cli-preview/bin/filen-cli", import.meta.url)
+const builtHelper = new URL("../src-tauri/generated/filen-cli-rs", import.meta.url)
 const preparedHelperOnly = {
-  skip: fs.existsSync(builtHelper) ? false : "optional helper has not been built in this checkout",
+  skip: fs.existsSync(builtHelper) ? false : "bundled helper has not been built in this checkout",
 }
 test("the prepared helper accepts the dry-run command and stops at sign-in", preparedHelperOnly, t => {
   const f = fixture(t)

@@ -107,7 +107,7 @@ async fn run_fixture(home: &Path) {
     let config_path = Config::config_path().unwrap();
     let rust_dir = Config::rust_data_dir().unwrap();
     let classic_pairs = Config::sync_pairs_path().unwrap();
-    let rust_cli = FilenCliRuntime::rust_beta_command().unwrap();
+    let rust_cli = home.join("bundled helpers/filen-cli-rs");
     for path in [&config_path, &rust_dir, &classic_pairs, &rust_cli] {
         assert!(
             path.starts_with(home),

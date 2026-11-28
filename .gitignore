@@ -37,6 +37,10 @@ dist-ssr
 src-tauri/target/
 src-tauri/generated/filen-cli
 src-tauri/generated/filen-cli-node
+src-tauri/generated/filen-cli-rs
+src-tauri/generated/filen-cli-rs.sha256
+src-tauri/generated/filen-cli-rs.stamp
+src-tauri/generated/.filen-rust-stage.*/
 src-tauri/generated/filen-cli.stamp
 src-tauri/generated/compliance/
 src-tauri/generated/licenses/

@@ -4,10 +4,11 @@
   "version": "0.1.37",
   "type": "module",
   "scripts": {
+    "build:backends": "bash scripts/build-backends.sh",
     "build:filen-cli": "bash scripts/build-filen-cli.sh",
     "preview:rust-cli": "node scripts/preview-rust-cli.mjs",
     "setup:rust-cli": "bash scripts/setup-rust-cli.sh",
-    "precheck": "npm run build:filen-cli",
+    "precheck": "npm run build:backends",
     "check": "npm run check:version && npm run check:npm-audit && npm run check:filen-cli && npm run check:rust-backports && npm run check:rust-audit && npm run check:fmt && npm run check:clippy && npm test && npm run test:arch && npm run test:workflows",
     "check:npm-audit": "npm audit --audit-level=high",
     "check:rust-backports": "node --test scripts/audit-rust-backports.test.mjs && node scripts/check-rust-backports.mjs",

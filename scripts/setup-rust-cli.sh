@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
-# Build the optional helper from the reviewed Filen release and locked security updates.
+# Build the native helper from the reviewed Filen release and locked security updates.
 set -euo pipefail
 umask 077
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 inputs="$repo_root/third-party/filen-cli-rs"
 version="$(cat "$inputs/VERSION")"
-source_commit=b38214667fe5b998e7267e050c5ed21b367bc5ff
-source_sha=62a929523e79d1224054dd7f88697f44043e597fde15eda16a06fa6540213792
-nightly=nightly-2026-02-20
+source "$inputs/source.sh"
 rustup_version=1.29.3
 case "$(uname -s):$(uname -m)" in
     Darwin:arm64)
@@ -101,6 +99,10 @@ export CARGO_TARGET_DIR="$cache/target"
 export RUSTFLAGS=-Zhigher-ranked-assumptions
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc
 (cd "$source_dir" && "$rustup" run "$nightly" cargo build --locked --release --target "$target" -p filen-cli)
+
+if [[ "${FILEN_BUNDLE_RUST_CLI:-}" == 1 ]]; then
+    bash "$repo_root/scripts/rust-cli-distribution.sh" notices "$source_dir" "$target"
+fi
 
 mkdir -p "$install_dir" "$work/config"
 staged="$(mktemp "$install_dir/.filen-cli.XXXXXXXX")"

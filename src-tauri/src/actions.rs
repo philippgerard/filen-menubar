@@ -309,7 +309,7 @@ pub fn show_about(app_handle: &tauri::AppHandle) {
          A lightweight menubar app for Filen cloud sync.\n\n\
          Author: Philipp Gerard\n\
          License: MIT\n\
-         Bundled Filen CLI backend: AGPL-3.0\n\n\
+         Bundled Classic and Rust CLIs: AGPL-3.0\n\n\
          https://github.com/philippgerard/filen-menubar",
         version
     );

@@ -2,6 +2,7 @@ _version: 1
 
 # Menu items
 menu:
+  reinstall_backend: "Installieren Sie Filen Menubar erneut, um das mitgelieferte Backend wiederherzustellen"
   review_sync: "Paar in der Rust-CLI überprüfen"
   status: "Status: %{status}"
   up_to_date: "Alle Dateien synchronisiert"

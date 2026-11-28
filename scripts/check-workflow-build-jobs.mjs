@@ -40,9 +40,13 @@ for (const name of ["build.yml", "checks.yml"]) {
 
   const cargoCache = unconditional("Cargo cache", item => item.uses?.startsWith("swatinem/rust-cache@"))
   const cleanup = unconditional("backend cache recovery", item => item.name === "Clear restored backend build inputs")
+  const backends = unconditional("bundle preparation", item => item.run?.trim() === "bash scripts/build-backends.sh")
+  const source = unconditional("Rust CLI source rebuild", item => item.run?.trim() === "bash scripts/ci-rust-cli-source.sh")
   const checks = unconditional("repository checks", item => item.run?.trim() === "npm run check")
   assert.ok(job.steps.indexOf(cargoCache) < job.steps.indexOf(cleanup), `${name}: backend recovery must follow cache restoration`)
-  assert.ok(job.steps.indexOf(cleanup) < job.steps.indexOf(checks), `${name}: backend recovery must precede repository checks`)
+  assert.ok(job.steps.indexOf(cleanup) < job.steps.indexOf(backends), `${name}: backend recovery must precede preparation`)
+  assert.ok(job.steps.indexOf(backends) < job.steps.indexOf(source), `${name}: source rebuild needs the prepared backend`)
+  assert.ok(job.steps.indexOf(source) < job.steps.indexOf(checks), `${name}: source rebuild must release build space before app checks`)
   assert.equal(cleanup.shell, "bash", `${name}: recovery must use the tested shell`)
 
   // Execute the workflow's command against a partially restored cache. Cargo
@@ -52,6 +56,7 @@ for (const name of ["build.yml", "checks.yml"]) {
     const checkout = path.join(fixture, "checkout")
     const backend = path.join(checkout, "src-tauri/target/filen-cli-build")
     const runtime = path.join(checkout, "src-tauri/target/node-runtime-cache")
+    const rust = path.join(checkout, "src-tauri/target/filen-rust-build")
     const survivors = [
       "src-tauri/target/debug/deps/libcached.rlib",
       "src-tauri/target/debug/build/cached/output",
@@ -64,6 +69,8 @@ for (const name of ["build.yml", "checks.yml"]) {
     writeFileSync(path.join(backend, "fingerprint/filen-sync/.git/HEAD"), "pinned commit\n")
     mkdirSync(runtime, { recursive: true })
     writeFileSync(path.join(runtime, "partial-runtime"), "incomplete")
+    mkdirSync(rust, { recursive: true })
+    writeFileSync(path.join(rust, "partial-checkout"), "incomplete")
     for (const relative of survivors) {
       const file = path.join(checkout, relative)
       mkdirSync(path.dirname(file), { recursive: true })
@@ -77,6 +84,7 @@ for (const name of ["build.yml", "checks.yml"]) {
       assert.equal(result.status, 0, `${name}: cache recovery failed: ${result.stderr}`)
       assert.equal(existsSync(backend), false, `${name}: incomplete backend checkout survived`)
       assert.equal(existsSync(runtime), false, `${name}: incomplete Node runtime survived`)
+      assert.equal(existsSync(rust), false, `${name}: incomplete Rust CLI build inputs survived`)
       for (const relative of survivors) assert.ok(existsSync(path.join(checkout, relative)), `${name}: recovery removed ${relative}`)
       assert.ok(existsSync(outside), `${name}: recovery removed unrelated files`)
     }

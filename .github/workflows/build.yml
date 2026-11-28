@@ -95,7 +95,7 @@ jobs:
       # backend checkouts. Recreate these inputs from the pinned sources.
       - name: Clear restored backend build inputs
         shell: bash
-        run: rm -rf -- src-tauri/target/filen-cli-build src-tauri/target/node-runtime-cache
+        run: rm -rf -- src-tauri/target/filen-cli-build src-tauri/target/node-runtime-cache src-tauri/target/filen-rust-build
 
       - name: Install Linux dependencies
         if: matrix.platform == 'ubuntu-22.04'
@@ -105,10 +105,16 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 install -y \
             libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev \
             libssl-dev libayatana-appindicator3-dev librsvg2-dev \
-            libdbus-1-dev pkg-config binutils rpm
+            libdbus-1-dev pkg-config binutils rpm rpm2cpio cpio cmake clang
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Build both bundled backends
+        run: bash scripts/build-backends.sh
+
+      - name: Package and rebuild Rust CLI corresponding source
+        run: bash scripts/ci-rust-cli-source.sh
 
       - name: Run release gates
         run: npm run check
@@ -153,7 +159,7 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain_path"
           security list-keychain -d user -s "$keychain_path"
 
-      - name: Sign native addon and Node helper
+      - name: Sign native addon and bundled CLI helpers
         if: matrix.platform == 'macos-latest'
         env:
           APPLE_SIGNING_IDENTITY: "Developer ID Application: Philipp Gérard (7WS855G6D3)"
@@ -162,6 +168,12 @@ jobs:
           set -euo pipefail
           addon="src-tauri/generated/filen-cli/node_modules/@jupiterpi/node-keyring/node-keyring.darwin-arm64.node"
           helper="src-tauri/generated/filen-cli-node"
+          rust_helper="src-tauri/generated/filen-cli-rs"
+          codesign --force --sign "$APPLE_SIGNING_IDENTITY" \
+            --identifier io.filen.menubar.filen-cli-rs \
+            --options runtime --timestamp "$rust_helper"
+          codesign --verify --strict --verbose=4 "$rust_helper"
+          shasum -a 256 "$rust_helper" | awk '{print $1}' > src-tauri/generated/filen-cli-rs.sha256
           codesign --force --sign "$APPLE_SIGNING_IDENTITY" \
             --identifier io.filen.menubar.filen-cli.keyring \
             --options runtime --timestamp "$addon"
@@ -171,7 +183,7 @@ jobs:
             --entitlements src-tauri/filen-cli.entitlements "$helper"
           codesign --verify --strict --verbose=4 "$addon"
           codesign --verify --strict --verbose=4 "$helper"
-          for file in "$addon" "$helper"; do
+          for file in "$addon" "$helper" "$rust_helper"; do
             signature="$(codesign -dv --verbose=4 "$file" 2>&1)"
             grep -Fq 'TeamIdentifier=7WS855G6D3' <<<"$signature"
             grep -Fq 'flags=0x10000(runtime)' <<<"$signature"
@@ -234,6 +246,12 @@ jobs:
           codesign --verify --deep --strict --verbose=4 "$app_path"
           codesign --verify --strict --verbose=4 "$helper_path"
           codesign --verify --strict --verbose=4 "$addon_path"
+          bash scripts/check-bundled-rust-cli.sh "$app_path"
+          rust_helper="$app_path/Contents/Helpers/filen-cli-rs"
+          rust_signature="$(codesign -dv --verbose=4 "$rust_helper" 2>&1)"
+          grep -Fxq 'Identifier=io.filen.menubar.filen-cli-rs' <<<"$rust_signature"
+          grep -Fxq 'TeamIdentifier=7WS855G6D3' <<<"$rust_signature"
+          grep -Fq 'flags=0x10000(runtime)' <<<"$rust_signature"
           helper_signature="$(codesign -dv --verbose=4 "$helper_path" 2>&1)"
           addon_signature="$(codesign -dv --verbose=4 "$addon_path" 2>&1)"
           host_signature="$(codesign -dv --verbose=4 "$host_path" 2>&1)"
@@ -263,7 +281,7 @@ jobs:
             plutil -convert json -o - - | \
             python3 -c 'import json,sys; data=json.load(sys.stdin); print("\n".join(sorted(data)))')"
           [[ "$helper_entitlement_keys" == 'com.apple.security.cs.allow-jit' ]]
-          for file in "$addon_path" "$host_path"; do
+          for file in "$addon_path" "$host_path" "$rust_helper"; do
             entitlements="$(codesign -d --entitlements :- "$file" 2>&1 || true)"
             if grep -Fq '<key>' <<<"$entitlements"; then
               echo "$file unexpectedly has entitlements" >&2
@@ -330,8 +348,10 @@ jobs:
           check_glibc_floor "$host"
           check_glibc_floor "$helper"
           check_glibc_floor "$addon"
+          check_glibc_floor "$runtime/filen-cli-rs"
+          bash scripts/check-bundled-rust-cli.sh "$root" "$rpm"
           [[ "$(rpm -qp --qf '%{LICENSE}' "$rpm")" == 'MIT AND AGPL-3.0-only' ]]
-          rpm -qlp "$rpm" | grep -Fq '/usr/lib/Filen Menubar/filen-cli/node'
+          grep -Fxq '/usr/lib/Filen Menubar/filen-cli/node' <<<"$(rpm -qlp "$rpm")"
           for file in NODE-LICENSE.txt THIRD_PARTY_NOTICES.txt runtime.cdx.json; do
             [[ -s "$root/usr/lib/Filen Menubar/licenses/filen-cli/$file" ]]
           done
@@ -343,6 +363,7 @@ jobs:
           name: ${{ matrix.name }}
           path: |
             src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            ${{ runner.temp }}/filen-rust-cli-*-source.tar.gz
             ${{ runner.temp }}/filen-menubar-cli-*-source.tar.gz
             ${{ runner.temp }}/filen-menubar-cli-*-runtime.cdx.json
             ${{ runner.temp }}/filen-menubar-cli-*-THIRD_PARTY_NOTICES.txt
@@ -356,6 +377,7 @@ jobs:
           path: |
             src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
             src-tauri/target/${{ matrix.target }}/release/bundle/rpm/*.rpm
+            ${{ runner.temp }}/filen-rust-cli-*-source.tar.gz
             ${{ runner.temp }}/filen-menubar-cli-*-source.tar.gz
             ${{ runner.temp }}/filen-menubar-cli-*-runtime.cdx.json
             ${{ runner.temp }}/filen-menubar-cli-*-THIRD_PARTY_NOTICES.txt
@@ -399,6 +421,19 @@ jobs:
           useradd --create-home builder
           chown -R builder: archbuild
           runuser -u builder -- bash -c 'cd archbuild && makepkg --noconfirm --nodeps'
+      - name: Verify Rust backend in Arch package
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d)"
+          bsdtar -xf archbuild/*.pkg.tar.zst -C "$root"
+          helper="$root/usr/lib/Filen Menubar/filen-cli/filen-cli-rs"
+          [[ "$(stat -c %a "$helper")" == 755 ]]
+          version="$(cat third-party/filen-cli-rs/VERSION)"
+          [[ "$("$helper" --skip-update --no-log-file --config-dir "$root/profile" --version)" == "Filen CLI $version" ]]
+          for notice in AGPL-3.0.txt README.md THIRD_PARTY_NOTICES.txt; do
+            cmp "$root/usr/share/licenses/filen-menubar-bin/filen-cli-rs/$notice" \
+              "$root/usr/lib/Filen Menubar/licenses/filen-cli-rs/$notice"
+          done
       - name: Lint package
         run: |
           namcap archbuild/PKGBUILD || echo "::warning::namcap flagged the PKGBUILD"

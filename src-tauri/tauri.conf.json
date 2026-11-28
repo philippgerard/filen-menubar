@@ -5,12 +5,12 @@
   "identifier": "io.filen.menubar",
   "build": {
     "beforeDevCommand": {
-      "script": "bash scripts/build-filen-cli.sh",
+      "script": "bash scripts/build-backends.sh",
       "cwd": "..",
       "wait": true
     },
     "beforeBuildCommand": {
-      "script": "bash scripts/build-filen-cli.sh",
+      "script": "bash scripts/build-backends.sh",
       "cwd": ".."
     },
     "frontendDist": "../src"
@@ -33,12 +33,13 @@
     "resources": {
       "generated/filen-cli": "filen-cli",
       "generated/licenses/filen-cli": "licenses/filen-cli",
+      "generated/licenses/filen-cli-rs": "licenses/filen-cli-rs",
       "../LICENSE": "licenses/filen-menubar/MIT.txt",
       "../third-party/filen-cli/AGPL-3.0.txt": "licenses/filen-cli/AGPL-3.0.txt",
       "../third-party/filen-cli/README.md": "licenses/filen-cli/README.md"
     },
     "shortDescription": "A lightweight menubar app for Filen cloud sync",
-    "longDescription": "Filen Menubar is a lightweight system tray application with an app-owned, patched Filen CLI backend for sync status monitoring.",
+    "longDescription": "Filen Menubar is a lightweight system tray application for Filen cloud sync. It bundles the Classic CLI and an optional Rust CLI.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -49,7 +50,8 @@
     "macOS": {
       "minimumSystemVersion": "13.5",
       "files": {
-        "Helpers/filen-menubar-cli": "generated/filen-cli-node"
+        "Helpers/filen-menubar-cli": "generated/filen-cli-node",
+        "Helpers/filen-cli-rs": "generated/filen-cli-rs"
       }
     },
     "linux": {
@@ -57,12 +59,14 @@
         "section": "utils",
         "priority": "optional",
         "files": {
-          "/usr/lib/Filen Menubar/filen-cli/node": "generated/filen-cli-node"
+          "/usr/lib/Filen Menubar/filen-cli/node": "generated/filen-cli-node",
+          "/usr/lib/Filen Menubar/filen-cli/filen-cli-rs": "generated/filen-cli-rs"
         }
       },
       "rpm": {
         "files": {
-          "/usr/lib/Filen Menubar/filen-cli/node": "generated/filen-cli-node"
+          "/usr/lib/Filen Menubar/filen-cli/node": "generated/filen-cli-node",
+          "/usr/lib/Filen Menubar/filen-cli/filen-cli-rs": "generated/filen-cli-rs"
         }
       }
     }

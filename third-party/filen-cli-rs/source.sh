@@ -1,0 +1,4 @@
+# Shared build and corresponding-source pins for the Rust helper.
+source_commit=b38214667fe5b998e7267e050c5ed21b367bc5ff
+source_sha=62a929523e79d1224054dd7f88697f44043e597fde15eda16a06fa6540213792
+nightly=nightly-2026-02-20
