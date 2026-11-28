@@ -15,7 +15,7 @@ if [[ "${1:-}" == notices && $# == 3 ]]; then
     target="$3"
     cd "$workspace"
     rustup run "$nightly" cargo metadata --locked --format-version 1 --filter-platform "$target" > "$work/metadata.json"
-    rustup run "$nightly" cargo tree --locked --offline --target "$target" -p filen-cli \
+    rustup run "$nightly" cargo tree --color never --locked --offline --target "$target" -p filen-cli \
         --edges normal,build --prefix none --format '{p}' > "$work/packages"
     node "$repo/scripts/rust-cli-notices.mjs" "$workspace" "$work/metadata.json" "$work/packages" "$work/THIRD_PARTY_NOTICES.txt"
     notices="$generated/licenses/filen-cli-rs"
