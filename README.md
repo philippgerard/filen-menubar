@@ -4,7 +4,7 @@
 
 Sync a folder with [Filen](https://filen.io) from the macOS menu bar or Linux system tray. See what’s pending, pause syncing, or open Recent Activity to see which files changed.
 
-**Rust CLI support is opt-in.** Builds from this revision bundle both Classic and the new Rust CLI on Apple silicon macOS and x86_64 Linux. Classic is the default. [Try Rust with a test folder](#enable-rust-for-a-test-pair).
+**Choose your sync backend.** Builds from this revision bundle Classic (the default) and the Rust CLI on Apple silicon macOS and x86_64 Linux. Rust can sync your main folder with your entire Filen drive, respecting your sync mode and ignore rules. [Use Rust for your main sync](#use-rust-for-your-main-sync) or [set up a separate folder pair](#set-up-a-separate-rust-pair).
 
 ## Screenshots
 
@@ -26,7 +26,7 @@ These macOS previews use synthetic sync activity and filenames.
 - **Cross-platform tray support** - Tauri's native tray on macOS and StatusNotifierItem (SNI) via `ksni` on Linux
 - **Auto-sync** - Optionally start syncing on launch
 - **Bundled sync engine** - Ships a pinned classic CLI patched with the newer Filen sync engine's memory fixes
-- **Bundled Rust sync engine (opt-in)** - [Enable the Rust backend](#optional-rust-cli-beta) for a separate pair, or use it with a previously verified main pair
+- **Bundled Rust sync engine (opt-in)** - [Enable the Rust backend](#optional-rust-cli-beta) for your main sync or a separate folder pair
 - **Logout confirmation** - Prevents accidental logout with a confirmation dialog
 - **Update check** - Manually check GitHub for a newer release from the tray menu
 
@@ -126,25 +126,72 @@ temporary copy on a filesystem with sufficient free space.
 
 Packages built from this revision include both Filen CLIs on Apple silicon
 macOS and x86_64 Linux. Classic is the default for new installations and
-upgrades. Choosing Rust uses the helper shipped with Menubar. End users can
-enable it without a terminal, a compiler, or a separate CLI download.
+upgrades. The Rust helper comes with Menubar. You can choose either backend without
+installing a compiler or downloading a separate CLI.
 
-#### Enable Rust for a test pair
+Install a Filen Menubar package that includes the Rust backend. Look for
+the Rust CLI source archive alongside the installers on the
+[release page](https://github.com/philippgerard/filen-menubar/releases).
+To try it before release, use the unsigned build from a successful PR
+workflow or [build this revision from source](#building-from-source).
 
-1. Install a Filen Menubar package that includes the Rust backend. Look for
-   the Rust CLI source archive alongside the installers on the
-   [release page](https://github.com/philippgerard/filen-menubar/releases).
-   To try it before release, use the unsigned build from a successful PR
-   workflow or [build this revision from source](#building-from-source).
-2. Create a disposable local folder outside your Classic sync folder and a
-   disposable remote folder below the Filen drive root, for example
-   `/filen-test`. Use a test account or a dedicated folder in your own account.
-   The first sync can change files on both sides. Filen recommends disposable
+#### Use Rust for your main sync
+
+Menubar watches one local folder and one remote folder, including their subfolders.
+With the Filen drive root (`/`) as your configured `remotePath`, Rust covers the
+whole drive according to your sync mode and ignore rules.
+
+**Switching from Classic for the first time?** Classic v3 and Rust keep different
+sync histories. A file present on only one side could be new or it could have
+been deleted on the other side. Menubar therefore resumes a main pair only after
+Rust has completed a sync for the same local path, remote folder, account and
+sync mode. The baseline lives in `rust-cli-main/sync-engine.db` beside the
+Menubar configuration. Menubar does not yet automate this migration. A temporary
+preview or a successful sync of a different test folder cannot establish the
+baseline for your main folder.
+
+**If your main pair already has that baseline**, pause the Classic writer and
+keep a recovery copy before switching. In **Settings...**, preserve your existing
+`localPath`, `remotePath`, `syncMode` and ignore settings, omit `rustPair`, and
+merge these fields into the configuration.
+
+```json
+{
+  "backend": "rust",
+  "rustUseMainPair": true
+}
+```
+
+Keep both sync engines stopped while checking the final plan.
+For CLI commands, the bundled Rust executable is
+`Filen Menubar.app/Contents/Helpers/filen-cli-rs` inside the macOS installation
+or `/usr/lib/Filen Menubar/filen-cli/filen-cli-rs` on Linux.
+To reuse an existing Classic login, invoke this helper once with
+`--skip-update --config-dir "<rust-cli-main>" --no-input --yes --import-classic-login`.
+It saves the session in the OS keyring. With the completed baseline and pair file
+in place, check the plan with
+`--skip-update --config-dir "<rust-cli-main>" --no-input --json sync --require-existing-pair --dry-run "<rust-cli-main>/syncPairs.json"`.
+The guarded command requires existing roots and leaves the local ignore file intact.
+After reviewing the plan, relaunch Menubar with Rust selected. The watcher verifies
+the pair and checks the configured ignore rules in the local `.filenignore` on every start.
+
+A dedicated launcher can set `FILEN_MENUBAR_CONFIG_NAME=rust-main` to use
+`config.rust-main.json` for this pair. Set `autoStart` to true in that file
+and false in the Classic launcher's `config.json`. Returning to Classic after
+Rust has synced requires reconciling its older baseline with both current trees.
+
+#### Set up a separate Rust pair
+
+1. Choose an existing local folder outside your Classic sync folder and a
+   remote folder below the Filen drive root. For an optional rehearsal, create
+   disposable folders such as `filen-test` and `/filen-test`. A first two-way
+   sync can change files on both sides. Filen recommends disposable
    data for its [public beta](https://filen.io/hub/the-new-filen-web-app-and-cli-are-now-in-public-beta/).
    To inspect proposed changes first, use the [preview on a copy](#rust-cli-preview-on-a-copy).
-3. Open **Settings...** in the tray. Merge these two fields into the existing
+2. Open **Settings...** in the tray. Merge these two fields into the existing
    `config.json` object, preserving its top-level paths and other settings.
-   Replace the example local path with the full path of the folder you created.
+   Omit `rustUseMainPair` or set it to `false`. Replace both example paths
+   with your chosen folders.
 
    ```json
    {
@@ -156,20 +203,20 @@ enable it without a terminal, a compiler, or a separate CLI download.
    }
    ```
 
-4. Save the file, choose **Quit** in the tray, and relaunch Filen Menubar.
-   Choose **Login...** and sign in to the account containing the remote
-   folder. Completing sign-in starts the test pair. On later launches,
+3. Save the file, choose **Quit** in the tray, and relaunch Filen Menubar.
+   If prompted, choose **Login...** and sign in to the account containing the remote
+   folder. Completing sign-in starts the selected pair. On later launches,
    `autoStart` controls whether to resume automatically. Choose **Resume Syncing**
    if the tray shows **Paused**.
-5. **Open Local Folder** should open the test folder. After a clean pass the tray
+4. **Open Local Folder** should open the selected folder. After a clean pass the tray
    shows **Synced**. If it shows **Sync Backend Missing**, reinstall a package
    that includes the pinned Rust helper, then relaunch.
 
 The Rust backend uses its own keyring entry, sync database, generated pair file
 and Recent Activity history. The app never imports the classic pair's baseline:
 the 0.3.1 importer expects `state/v2`, while Menubar records its current classic
-baseline in `state/v3`. The beta pair uses the configured `syncMode`, `ignore`
-and `excludeDotFiles`. The Rust CLI adds ignore rules to the test folder's
+baseline in `state/v3`. The separate pair uses the configured `syncMode`, `ignore`
+and `excludeDotFiles`. The Rust CLI adds ignore rules to the local folder's
 `.filenignore`; removing a rule from settings also requires removing it there.
 
 The tray reports completed uploads and downloads, transfer progress, and passes
@@ -183,34 +230,6 @@ the pair and may update `.filenignore`. Only use it with test data.
 To return to classic, quit the app, change `backend` to `"classic"` (or remove
 the field), and relaunch. The original top-level paths and classic session will
 be used again.
-
-#### Use a previously verified main pair
-
-Set `"backend": "rust"` and `"rustUseMainPair": true` to watch the configured
-`localPath` and `remotePath`, including the account root. Omit `rustPair`.
-This setting resumes a completed **Rust** baseline for those exact paths, account
-and sync mode in `rust-cli-main/sync-engine.db` beside the Menubar configuration.
-Menubar has no automatic migration from Classic v3. The read-only preview uses
-a temporary database, so it does not prepare a main pair for sync.
-If this is your first Rust run, use the test-pair instructions above. For a
-migrated main pair, keep a recovery copy and stop the Classic writer before
-checking the final plan. The Rust watcher checks the existing pair and the
-configured local ignore rules on every start.
-
-For CLI commands, the bundled Rust executable is
-`Filen Menubar.app/Contents/Helpers/filen-cli-rs` inside the macOS installation
-or `/usr/lib/Filen Menubar/filen-cli/filen-cli-rs` on Linux.
-To reuse an existing Classic login, invoke this helper once with
-`--skip-update --config-dir "<rust-cli-main>" --no-input --yes --import-classic-login`.
-It saves the session in the OS keyring. With the completed baseline and pair file
-in place, check the plan with
-`--skip-update --config-dir "<rust-cli-main>" --no-input --json sync --require-existing-pair --dry-run "<rust-cli-main>/syncPairs.json"`.
-The guarded command requires existing roots and leaves the local ignore file intact.
-
-A dedicated launcher can set `FILEN_MENUBAR_CONFIG_NAME=rust-main` to use
-`config.rust-main.json` for this pair. Set `autoStart` to true in that file
-and false in the Classic launcher's `config.json`. Returning to Classic after
-Rust has synced requires reconciling its older baseline with both current trees.
 
 ### Build Dependencies
 
@@ -446,7 +465,7 @@ Configuration is stored in a JSON file:
 | Option | Description | Default |
 |--------|-------------|---------|
 | `backend` | Selected CLI, `classic` or `rust`. See [Rust setup](#optional-rust-cli-beta). | `classic` |
-| `rustPair` | Explicit local and remote test paths for the Rust CLI | Unset |
+| `rustPair` | Local and remote paths for a separate Rust pair | Unset |
 | `rustUseMainPair` | Watch the configured main paths using a completed Rust baseline | `false` |
 | `localPath` | Local folder to sync | `~/Filen` |
 | `remotePath` | Remote Filen path | `/` |

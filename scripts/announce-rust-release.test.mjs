@@ -60,7 +60,7 @@ esac
   run();
   const body = readFileSync(file("posted.md"), "utf8");
   assert.match(body, /releases\/tag\/v1\.2\.3/);
-  assert.match(body, /\/blob\/v1\.2\.3\/README\.md#enable-rust-for-a-test-pair/);
+  assert.match(body, /\/blob\/v1\.2\.3\/README\.md#use-rust-for-your-main-sync/);
   assert.ok(body.includes(marker));
   json("comments.json", [[], [{ user: { login: "github-actions[bot]" }, body }]]);
   run();
