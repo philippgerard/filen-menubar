@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local};
+use jiff::Zoned;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::Arc;
@@ -20,6 +20,8 @@ pub enum SyncState {
     Syncing,
     /// Sync paused
     Paused,
+    /// A pass left changes that require manual review
+    AttentionRequired,
     /// Error occurred during sync
     Error,
     /// Bundled sync backend is missing or incompatible
@@ -80,6 +82,7 @@ impl SyncState {
                 SyncState::Synced,
                 SyncState::Error,
                 SyncState::Offline,
+                SyncState::AttentionRequired,
                 SyncState::Paused,
             ],
             // Syncing can complete, scan again, fail, or be paused
@@ -88,6 +91,7 @@ impl SyncState {
                 SyncState::Scanning,
                 SyncState::Error,
                 SyncState::Offline,
+                SyncState::AttentionRequired,
                 SyncState::Paused,
             ],
             // Synced can start new sync cycle, be paused, or logout
@@ -95,6 +99,7 @@ impl SyncState {
                 SyncState::Scanning,
                 SyncState::Syncing,
                 SyncState::NotLoggedIn,
+                SyncState::AttentionRequired,
                 SyncState::Paused,
             ],
             // Paused can resume or logout
@@ -108,7 +113,17 @@ impl SyncState {
                 SyncState::Scanning,
                 SyncState::NotLoggedIn,
                 SyncState::CliNotFound,
+                SyncState::AttentionRequired,
                 SyncState::Paused,
+            ],
+            SyncState::AttentionRequired => &[
+                SyncState::Scanning,
+                SyncState::Syncing,
+                SyncState::Synced,
+                SyncState::Error,
+                SyncState::Offline,
+                SyncState::Paused,
+                SyncState::NotLoggedIn,
             ],
             // CLI not found can retry (goes back to starting to recheck)
             SyncState::CliNotFound => &[SyncState::Starting, SyncState::NotLoggedIn],
@@ -117,6 +132,7 @@ impl SyncState {
                 SyncState::Scanning,
                 SyncState::Syncing,
                 SyncState::Error,
+                SyncState::AttentionRequired,
                 SyncState::Paused,
             ],
         }
@@ -151,6 +167,7 @@ impl SyncState {
             SyncState::Scanning => rust_i18n::t!("status.scanning").to_string(),
             SyncState::Syncing => rust_i18n::t!("status.syncing").to_string(),
             SyncState::Paused => rust_i18n::t!("status.paused").to_string(),
+            SyncState::AttentionRequired => rust_i18n::t!("status.attention_required").to_string(),
             SyncState::Error => rust_i18n::t!("status.error").to_string(),
             SyncState::CliNotFound => rust_i18n::t!("status.cli_not_found").to_string(),
             SyncState::Offline => rust_i18n::t!("status.offline").to_string(),
@@ -167,7 +184,7 @@ impl SyncState {
             SyncState::Scanning => "syncing",
             SyncState::Syncing => "syncing",
             SyncState::Paused => "idle",
-            SyncState::Error => "error",
+            SyncState::AttentionRequired | SyncState::Error => "error",
             SyncState::CliNotFound => "error",
             SyncState::Offline => "idle",
         }
@@ -184,7 +201,10 @@ impl SyncState {
     pub fn is_error(&self) -> bool {
         matches!(
             self,
-            SyncState::Error | SyncState::CliNotFound | SyncState::Offline
+            SyncState::AttentionRequired
+                | SyncState::Error
+                | SyncState::CliNotFound
+                | SyncState::Offline
         )
     }
 }
@@ -291,7 +311,7 @@ pub struct StateSnapshot {
     pub pending_count: u32,
     pub current_transfer: Option<CurrentTransfer>,
     /// When the last sync cycle completed successfully
-    pub last_synced: Option<DateTime<Local>>,
+    pub last_synced: Option<Zoned>,
 }
 
 impl Default for StateSnapshot {
@@ -320,7 +340,7 @@ struct AppStateInner {
     is_logged_in: bool,
     pending_count: u32,
     current_transfer: Option<CurrentTransfer>,
-    last_synced: Option<DateTime<Local>>,
+    last_synced: Option<Zoned>,
 }
 
 impl AppState {
@@ -354,7 +374,7 @@ impl AppState {
             sync_state: inner.sync_state,
             pending_count: inner.pending_count,
             current_transfer: inner.current_transfer.clone(),
-            last_synced: inner.last_synced,
+            last_synced: inner.last_synced.clone(),
         };
         // Ignore send errors (no receivers)
         let _ = self.notify_tx.send(snapshot);
@@ -487,13 +507,13 @@ impl AppState {
     /// Record that a sync cycle just completed successfully
     pub async fn set_last_synced_now(&self) {
         let mut inner = self.inner.write().await;
-        inner.last_synced = Some(Local::now());
+        inner.last_synced = Some(Zoned::now());
         self.notify(&inner);
     }
 
     #[allow(dead_code)]
-    pub async fn get_last_synced(&self) -> Option<DateTime<Local>> {
-        self.inner.read().await.last_synced
+    pub async fn get_last_synced(&self) -> Option<Zoned> {
+        self.inner.read().await.last_synced.clone()
     }
 
     /// Update progress of the current transfer (bytes transferred)
@@ -796,6 +816,7 @@ mod tests {
             SyncState::Scanning,
             SyncState::Syncing,
             SyncState::Paused,
+            SyncState::AttentionRequired,
             SyncState::Error,
             SyncState::CliNotFound,
             SyncState::Offline,

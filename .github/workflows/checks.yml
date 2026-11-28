@@ -85,12 +85,25 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             libdbus-1-dev \
+            cmake clang \
             pkg-config \
             binutils \
             rpm
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Build and smoke-test the optional Rust CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          backend="$PWD/src-tauri/target/rust-cli-preview/bin"
+          bash scripts/setup-rust-cli.sh "$backend"
+          version="$(cat third-party/filen-cli-rs/VERSION)"
+          [[ "$("$backend/filen-cli" --skip-update --config-dir "$RUNNER_TEMP/filen-version" --no-log-file --version)" == "Filen CLI $version" ]]
+          # The tests use only the installed binary. Free the private nightly
+          # toolchain and build artifacts before compiling the app and packages.
+          rm -rf -- src-tauri/target/filen-rust-build
 
       - name: Run checks
         run: npm run check

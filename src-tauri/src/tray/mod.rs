@@ -35,7 +35,7 @@ pub fn get_animated_dots(animation_frame: u8) -> &'static str {
 /// - "No internet connection" when offline
 /// - "Syncing is paused" when paused
 /// - Animated dots during scanning/starting
-/// - File count when syncing ("1 file remaining" or "X files remaining")
+/// - Pending operations while syncing
 /// - "Up to date" when synced (with the last sync time when known)
 pub fn get_pending_text(
     sync_state: SyncState,
@@ -46,6 +46,13 @@ pub fn get_pending_text(
     // For Offline state, show "No internet connection"
     if sync_state == SyncState::Offline {
         return rust_i18n::t!("menu.no_internet").to_string();
+    }
+
+    if sync_state == SyncState::AttentionRequired {
+        return rust_i18n::t!("menu.review_sync").to_string();
+    }
+    if matches!(sync_state, SyncState::Error | SyncState::CliNotFound) {
+        return sync_state.status_text();
     }
 
     // Paused: make it clear that nothing is being synced right now
@@ -60,10 +67,12 @@ pub fn get_pending_text(
 
     if pending_count > 0 {
         if pending_count == 1 {
-            rust_i18n::t!("menu.file_remaining").to_string()
+            rust_i18n::t!("menu.operation_remaining").to_string()
         } else {
-            rust_i18n::t!("menu.files_remaining", count = pending_count).to_string()
+            rust_i18n::t!("menu.operations_remaining", count = pending_count).to_string()
         }
+    } else if sync_state == SyncState::Syncing {
+        get_animated_dots(animation_frame).to_string()
     } else if sync_state == SyncState::Synced {
         match last_synced {
             Some(time) => rust_i18n::t!("menu.up_to_date_at", time = time).to_string(),
@@ -86,6 +95,7 @@ pub fn pause_resume_enabled(sync_state: SyncState, login_state: Option<bool>) ->
                 | SyncState::Scanning
                 | SyncState::Syncing
                 | SyncState::Paused
+                | SyncState::AttentionRequired
                 | SyncState::Error
                 | SyncState::Offline
         )
@@ -187,6 +197,18 @@ mod tests {
         assert_eq!(get_animated_dots(3), ".");
         assert_eq!(get_animated_dots(4), "..");
         assert_eq!(get_animated_dots(5), "...");
+    }
+
+    #[test]
+    fn held_pass_offers_pause_and_displays_review_hint() {
+        assert!(pause_resume_enabled(
+            SyncState::AttentionRequired,
+            Some(true)
+        ));
+        assert_eq!(
+            get_pending_text(SyncState::AttentionRequired, 0, 0, None),
+            rust_i18n::t!("menu.review_sync").to_string()
+        );
     }
 
     #[test]

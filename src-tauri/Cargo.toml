@@ -21,7 +21,7 @@ dirs = "7"
 thiserror = "2"
 log = "0.4"
 fern = "0.7"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+jiff = "0.2"
 open = "5"
 image = { version = "0.25", default-features = false, features = ["png"] }
 tauri-plugin-dialog = "2.4.2"

@@ -64,7 +64,7 @@ fn decoded_icons() -> &'static [Option<DecodedIcon>; 6] {
 fn get_icon_for_state(state: SyncState, animation_frame: u8) -> Option<Image<'static>> {
     let index = match state {
         SyncState::Synced | SyncState::Paused | SyncState::NotLoggedIn | SyncState::Offline => 0,
-        SyncState::Error | SyncState::CliNotFound => 1,
+        SyncState::AttentionRequired | SyncState::Error | SyncState::CliNotFound => 1,
         SyncState::Starting | SyncState::Scanning | SyncState::Syncing => {
             // Cycle through 4 frames for pulsing animation
             2 + (animation_frame % 4) as usize

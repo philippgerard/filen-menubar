@@ -1,4 +1,5 @@
 {
   "version": "0.23.0",
-  "archiveSha256": "956f85aedfb64db887ec38466f982fc2b1ae55de726d4a12f2fddd5b812c6446"
+  "archiveSha256": "956f85aedfb64db887ec38466f982fc2b1ae55de726d4a12f2fddd5b812c6446",
+  "rustsecRevision": "ba5298789182e2f57f96ce0be48d9fa9c8e5d472"
 }

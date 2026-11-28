@@ -51,6 +51,23 @@ test("only exact pending ksni maintenance notices qualify, never vulnerabilities
   }
 })
 
+test("chrono maintenance notice requires the exact unused package across targets and features", () => {
+  const notice = { advisory: { id: "RUSTSEC-2026-0543", package: "chrono" }, package: { name: "chrono", version: "0.4.45" } }
+  const tree = "filen-menubar v0.1.37 (/repo)\njiff v0.2.38\nserde_with v3.24.0\n"
+  const audit = report({ unmaintained: [notice] })
+  assert.match(assessRustAudit(audit, tree)[0], /absent from the application build graph/)
+  for (const invalidTree of ["", "serde_with v3.24.0\n", tree + "chrono v0.4.45\n"]) {
+    assert.throws(() => assessRustAudit(audit, invalidTree), /Unpatched/)
+  }
+  for (const warnings of [
+    { unsound: [notice] },
+    { unmaintained: [{ ...notice, package: { name: "chrono", version: "0.4.46" } }] },
+    { unmaintained: [{ ...notice, advisory: { id: "RUSTSEC-FUTURE", package: "chrono" } }] },
+  ]) assert.throws(() => assessRustAudit(report(warnings), tree), /Unpatched/)
+  audit.vulnerabilities = { found: true, count: 1, list: [notice] }
+  assert.throws(() => assessRustAudit(audit, tree), /Unpatched Rust vulnerability/)
+})
+
 test("the audit fails closed when invoked through a symlinked checkout", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "rust-audit-gate-"))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))

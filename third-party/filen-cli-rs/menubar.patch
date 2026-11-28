@@ -1,0 +1,605 @@
+diff --git a/filen-cli/Cargo.toml b/filen-cli/Cargo.toml
+index e1ac28f..afcfb3b 100644
+--- a/filen-cli/Cargo.toml
++++ b/filen-cli/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "filen-cli"
+-version = "0.3.1"
++version = "0.3.1-menubar.3"
+ authors = ["FilenCloudDienste"]
+ edition = "2024"
+ repository = "https://github.com/FilenCloudDienste/filen-rs"
+diff --git a/filen-cli/src/auth/mod.rs b/filen-cli/src/auth/mod.rs
+index ac8e256..a5625c6 100644
+--- a/filen-cli/src/auth/mod.rs
++++ b/filen-cli/src/auth/mod.rs
+@@ -159,24 +159,8 @@ impl LazyClient {
+ 					client_config_args,
+ 				)
+ 				.await?;
+-				let (cache_callback_tx, cache_callback_rx) = tokio::sync::mpsc::unbounded_channel();
+-				client
+-					.configure_cache(config.config_dir.join(CACHE_FILE_NAME), move |msgs| {
+-						for msg in msgs {
+-							cache_callback_tx.send(msg).unwrap_or_else(|e| {
+-								log::warn!("Failed to send cache callback message: {:?}", e);
+-							});
+-						}
+-					})
+-					.await
+-					.context("Failed to configure cache")?;
+-				let auth_config_path_arg = auth_config_path_arg.take();
+-				*self = Self::Authenticated {
+-					client: Arc::new(client),
+-					cache_callback_rx,
+-					auth_config_path_arg,
+-					kept_login: kept,
+-				};
++				*self =
++					Self::with_login(config, client, kept, auth_config_path_arg.clone()).await?;
+ 				let Self::Authenticated {
+ 					client, kept_login, ..
+ 				} = self
+@@ -188,6 +172,42 @@ impl LazyClient {
+ 		}
+ 	}
+ 
++	/// Use the classic CLI's native importer in memory. The preview never saves a login,
++	/// prompts, or falls through to the interactive/default profile if the import fails.
++	pub(crate) async fn from_classic_login(
++		config: &CliConfig,
++		dir: &Path,
++		args: &ClientConfigArgs,
++	) -> Result<Self> {
++		let (client, path) = restored_classic_login(dir, args).await?;
++		Self::with_login(config, client, KeptLogin::OldCli(path), None).await
++	}
++
++	async fn with_login(
++		config: &CliConfig,
++		client: Client,
++		kept: KeptLogin,
++		auth_config_path_arg: Option<String>,
++	) -> Result<Self> {
++		let (cache_callback_tx, cache_callback_rx) = tokio::sync::mpsc::unbounded_channel();
++		client
++			.configure_cache(config.config_dir.join(CACHE_FILE_NAME), move |msgs| {
++				for msg in msgs {
++					cache_callback_tx.send(msg).unwrap_or_else(|e| {
++						log::warn!("Failed to send cache callback message: {:?}", e);
++					});
++				}
++			})
++			.await
++			.context("Failed to configure cache")?;
++		Ok(Self::Authenticated {
++			client: Arc::new(client),
++			cache_callback_rx,
++			auth_config_path_arg,
++			kept_login: kept,
++		})
++	}
++
+ 	/// The auth config file given with `--auth-config-path`, if any.
+ 	fn auth_config_path_arg(&self) -> Option<&Path> {
+ 		match self {
+@@ -1052,7 +1072,7 @@ const KEEP_LOGGED_IN_PROMPT: &str = "Keep me logged in?";
+ /// config file. The answer defaults to yes, unlike in the old Filen CLI, since the login is kept
+ /// in the system keyring, not in a file. Returns where the login was kept.
+ fn offer_to_keep_logged_in(config: &CliConfig, ui: &mut UI, client: &Client) -> Result<KeptLogin> {
+-	if !ui.prompt_confirm(KEEP_LOGGED_IN_PROMPT, true)? {
++	if keyring_disabled_for_testing() || !ui.prompt_confirm(KEEP_LOGGED_IN_PROMPT, true)? {
+ 		return Ok(KeptLogin::Nowhere);
+ 	}
+ 	let sdk_config = serialize_auth_config(client)?;
+@@ -1141,16 +1161,7 @@ async fn authenticate_from_old_cli(
+ 	}
+ 	let is_dev = cfg!(debug_assertions);
+ 	let data_dir = is_default_config_dir(config, is_dev)
+-		.then(|| {
+-			let home_install_dir = dirs::home_dir()
+-				.map(|home| home.join(".filen-cli"))
+-				.filter(|dir| dir.exists());
+-			old_cli::data_dir(
+-				is_dev,
+-				dirs::config_dir().as_deref(),
+-				home_install_dir.as_deref(),
+-			)
+-		})
++		.then(classic_data_dir)
+ 		.flatten();
+ 	let working_dir = std::env::current_dir()
+ 		.inspect_err(|e| {
+@@ -1161,13 +1172,115 @@ async fn authenticate_from_old_cli(
+ 		})
+ 		.ok();
+ 	let saved = old_cli::find(working_dir.as_deref(), data_dir.as_deref());
+-	import_old_cli_login(config, ui, saved, client_config_args, |name| {
+-		if keyring_disabled_for_testing() {
+-			return Ok(None);
+-		}
+-		KeyringChunkStore::new(old_cli::KEYCHAIN_SERVICE).get(name)
++	import_old_cli_login(config, ui, saved, client_config_args, classic_keyring_key).await
++}
++
++fn classic_keyring_key(name: &str) -> Result<Option<String>> {
++	if keyring_disabled_for_testing() {
++		return Ok(None);
++	}
++	KeyringChunkStore::new(old_cli::KEYCHAIN_SERVICE).get(name)
++}
++
++fn classic_data_dir() -> Option<PathBuf> {
++	let home_install_dir = dirs::home_dir()
++		.map(|home| home.join(".filen-cli"))
++		.filter(|dir| dir.exists());
++	old_cli::data_dir(
++		cfg!(debug_assertions),
++		dirs::config_dir().as_deref(),
++		home_install_dir.as_deref(),
++	)
++}
++
++/// Verify isolation before the CLI opens any caches, logs or active profile.
++pub(crate) fn classic_preview_data_dir(config: &Path) -> Result<PathBuf> {
++	let scratch = config
++		.canonicalize()
++		.context("The preview config directory must already exist")?;
++	let classic = classic_data_dir().context("No classic Filen CLI data directory")?;
++	let default = default_config_dir(cfg!(debug_assertions))
++		.context("No default Filen CLI config directory")?;
++	for path in [&classic, &default] {
++		let path = canonical_or_given(path);
++		anyhow::ensure!(
++			!scratch.starts_with(&path) && !path.starts_with(&scratch),
++			"Classic preview requires a separate config directory"
++		);
++	}
++	Ok(classic)
++}
++
++async fn restored_classic_login(dir: &Path, args: &ClientConfigArgs) -> Result<(Client, PathBuf)> {
++	let saved = old_cli::find(None, Some(dir))
++		.into_iter()
++		.next()
++		.context("No saved classic Filen login")?;
++	let client = restore_old_cli_login(&saved, args, || {
++		classic_keyring_key(old_cli::keychain_key_name(cfg!(debug_assertions)))
+ 	})
++	.await?;
++	Ok((client, saved.path))
++}
++
++pub(crate) async fn import_classic_login_to_keyring(
++	config: &CliConfig,
++	dir: &Path,
++	args: &ClientConfigArgs,
++) -> Result<()> {
++	anyhow::ensure!(
++		!cfg!(feature = "is_docker") && !keyring_disabled_for_testing(),
++		"System keyring required"
++	);
++	let lock = std::fs::OpenOptions::new()
++		.read(true)
++		.write(true)
++		.create(true)
++		.truncate(false)
++		.open(config.config_dir.join("import-classic-login.lock"))?;
++	lock.try_lock()
++		.context("Another login import is in progress")?;
++	let location = KeyringLocation::of(config);
++	let store = location.store();
++	let entry = LongKeyringEntry::new(&store, &location.entry_name);
++	anyhow::ensure!(
++		entry.read()?.is_none(),
++		"This Rust profile already has a saved login"
++	);
++	let (client, _) = restored_classic_login(dir, args)
++		.await
++		.map_err(|_| anyhow!("Could not restore the saved classic login"))?;
++	// A one-time migration requires a real authenticated response, including when offline.
++	tokio::time::timeout(
++		LOGIN_CHECK_TIMEOUT,
++		client.find_dir_uuid(client.root().uuid(), LOGIN_CHECK_DIR_NAME),
++	)
+ 	.await
++	.context("Filen did not confirm the classic login in time")?
++	.map_err(|_| anyhow!("Filen could not confirm the classic login"))?;
++	let config = serialize_auth_config(&client)
++		.map_err(|_| anyhow!("Could not encode the restored login"))?;
++	store_new_login(&entry, &config)
++}
++
++fn store_new_login(entry: &LongKeyringEntry<'_>, value: &str) -> Result<()> {
++	anyhow::ensure!(
++		entry.read()?.is_none(),
++		"This Rust profile already has a saved login"
++	);
++	let result = entry.write(value).and_then(|()| {
++		anyhow::ensure!(
++			entry.read()?.as_deref() == Some(value),
++			"Could not verify the new keyring entry"
++		);
++		Ok(())
++	});
++	if result.is_err() {
++		entry
++			.delete()
++			.context("Could not clean up the incomplete keyring entry")?;
++	}
++	result
+ }
+ 
+ /// [`authenticate_from_old_cli`] with the `saved` logins, and `keychain` looking up a key the old
+@@ -2333,6 +2446,15 @@ mod tests {
+ 		);
+ 	}
+ 
++	#[test]
++	fn the_one_time_import_never_overwrites_a_login() {
++		let store = MemoryChunkStore::default();
++		let entry = LongKeyringEntry::new(&store, "sdk-config");
++		super::store_new_login(&entry, "first").unwrap();
++		assert!(super::store_new_login(&entry, "another").is_err());
++		assert_eq!(entry.read().unwrap().as_deref(), Some("first"));
++	}
++
+ 	/// A keyring that fails every access, as one without a keyring service does.
+ 	struct UnavailableChunkStore;
+ 
+diff --git a/filen-cli/src/commands/sync_cmd/ignore_file.rs b/filen-cli/src/commands/sync_cmd/ignore_file.rs
+index 029cfbb..790e5ad 100644
+--- a/filen-cli/src/commands/sync_cmd/ignore_file.rs
++++ b/filen-cli/src/commands/sync_cmd/ignore_file.rs
+@@ -21,6 +21,23 @@ const FILENIGNORE: &str = ".filenignore";
+ /// file itself, which a pair that uploads then syncs like the rest.
+ pub(super) const EXCLUDE_DOT_FILES_RULES: &[&str] = &[".*", "!/.filenignore"];
+ 
++/// A migrated pair keeps its local file intact, including during a dry run.
++pub(super) fn require_rules(root: &Path, rules: &[String]) -> Result<()> {
++	if rule_lines(rules).next().is_some() {
++		let path = root.join(FILENIGNORE);
++		anyhow::ensure!(
++			path.symlink_metadata()?.is_file(),
++			"Expected a regular .filenignore"
++		);
++		let text = fs::read_to_string(path)?;
++		anyhow::ensure!(
++			merged_rules(&text, rules).is_none(),
++			"Required sync rules are missing from .filenignore"
++		);
++	}
++	Ok(())
++}
++
+ /// Adds each line of `rules` that the `.filenignore` at `root` does not hold yet to its end,
+ /// creating the file if there is none. Lines already there are left as they are, so adding the
+ /// same rules again changes nothing, and a rule that is no longer given is not removed.
+diff --git a/filen-cli/src/commands/sync_cmd/mod.rs b/filen-cli/src/commands/sync_cmd/mod.rs
+index 76f81ee..34e9af4 100644
+--- a/filen-cli/src/commands/sync_cmd/mod.rs
++++ b/filen-cli/src/commands/sync_cmd/mod.rs
+@@ -303,6 +303,9 @@ pub(crate) enum SyncCommands {
+ 		/// The sync pairs are registered as without it.
+ 		#[arg(long, conflicts_with_all = ["once", "continuous", "approve_mass_deletions", "keep_local", "keep_remote", "keep_both", "debounce_ms", "safety_net_secs"])]
+ 		dry_run: bool,
++		/// Require one previously completed pair matching the local root, remote UUID and mode.
++		#[arg(long)]
++		require_existing_pair: bool,
+ 		/// How long, in milliseconds, a burst of changes must go quiet before a pass syncs it (1 to 60000; 800 by default).
+ 		/// Applies to a continuous sync only.
+ 		#[arg(long, value_name = "MS", value_parser = watch_timings::parse_debounce_ms, conflicts_with = "once")]
+@@ -438,6 +441,7 @@ impl SyncCommands {
+ 				// the default, which `--once` turns off
+ 				continuous: _,
+ 				dry_run,
++				require_existing_pair,
+ 				debounce_ms,
+ 				safety_net_secs,
+ 				approve_mass_deletions,
+@@ -455,7 +459,17 @@ impl SyncCommands {
+ 				};
+ 				let pairs = given_pairs(pairs, pair_options);
+ 				let passes = passes_of(dry_run, once, debounce_ms, safety_net_secs)?;
+-				sync(config, ui, client, working_path, &pairs, passes, &settle).await?;
++				sync(
++					config,
++					ui,
++					client,
++					working_path,
++					&pairs,
++					passes,
++					&settle,
++					require_existing_pair,
++				)
++				.await?;
+ 			}
+ 			Self::ListSyncPairs => manage::list_sync_pairs(config, ui, client).await?,
+ 			Self::RemoveSyncPair { pair } => {
+@@ -540,6 +554,7 @@ struct Settle {
+ 	conflict_resolutions: ConflictResolutions,
+ }
+ 
++#[allow(clippy::too_many_arguments)]
+ async fn sync(
+ 	config: &CliConfig,
+ 	ui: &mut UI,
+@@ -548,9 +563,17 @@ async fn sync(
+ 	pair_definitions: &[String],
+ 	passes: Passes,
+ 	settle: &Settle,
++	require_existing_pair: bool,
+ ) -> Result<()> {
+ 	// before logging in, so that a bad definition fails at once
+ 	let sync_dirs = sync_dirs(config);
++	if require_existing_pair {
++		let db = config.config_dir.join("sync-engine.db");
++		anyhow::ensure!(
++			db.symlink_metadata().is_ok_and(|m| m.is_file()),
++			"A previously completed sync database is required"
++		);
++	}
+ 	let parsed = sync_pairs::parse_sync_pairs(&sync_dirs, pair_definitions)?;
+ 	for warning in sync_pairs::local_trash_warnings(&parsed) {
+ 		ui.print_warning(&warning);
+@@ -564,23 +587,30 @@ async fn sync(
+ 		working_path,
+ 		&sync_dirs,
+ 		parsed,
+-		passes != Passes::DryRun,
++		passes != Passes::DryRun && !require_existing_pair,
+ 	)
+ 	.await?;
+ 
+ 	let engine = Arc::new(open_engine(config, client).await?);
+-	let pair_ids = sync_pairs::register_sync_pairs(ui, &engine, client, &pair_definitions)
+-		.await
+-		.context("Failed to add sync pairs")?;
+-
+-	// only this run's pairs: the database also holds every pair earlier runs registered
+-	let pairs = sync_pairs::records_of(
+-		engine
++	let pairs = if require_existing_pair {
++		let pairs = engine
+ 			.list_pairs()
+ 			.await
+-			.context("Failed to list sync pairs")?,
+-		&pair_ids,
+-	)?;
++			.context("Failed to list sync pairs")?;
++		sync_pairs::require_existing_pair(&pairs, &pair_definitions)?;
++		pairs
++	} else {
++		let ids = sync_pairs::register_sync_pairs(ui, &engine, client, &pair_definitions)
++			.await
++			.context("Failed to add sync pairs")?;
++		sync_pairs::records_of(
++			engine
++				.list_pairs()
++				.await
++				.context("Failed to list sync pairs")?,
++			&ids,
++		)?
++	};
+ 	// once, before the passes start: labelling an event must not ask the server for anything
+ 	let labels = sync_pairs::pair_labels(client, &pairs).await;
+ 	// the watch timings, or none for a single pass
+diff --git a/filen-cli/src/commands/sync_cmd/sync_pairs.rs b/filen-cli/src/commands/sync_cmd/sync_pairs.rs
+index 6f847ae..4abeaa9 100644
+--- a/filen-cli/src/commands/sync_cmd/sync_pairs.rs
++++ b/filen-cli/src/commands/sync_cmd/sync_pairs.rs
+@@ -44,6 +44,24 @@ pub(crate) struct PairDefinition {
+ 	legacy_state_dir: PathBuf,
+ }
+ 
++/// A graduated pair can never be registered again against a different account, root, or mode.
++pub(super) fn require_existing_pair(
++	records: &[PairRecord],
++	definitions: &[PairDefinition],
++) -> Result<()> {
++	let ([record], [definition]) = (records, definitions) else {
++		anyhow::bail!("Exactly one completed sync pair and one pair definition are required");
++	};
++	anyhow::ensure!(
++		record.first_pass_completed
++			&& record.remote_root == definition.remote_root
++			&& record.mode == definition.mode
++			&& definition.local.canonicalize()? == Path::new(&record.local_root),
++		"Sync root, account, mode, or completed baseline does not match the existing pair"
++	);
++	ignore_file::require_rules(&definition.local, &definition.ignore)
++}
++
+ /// A sync pair as its definition gives it.
+ #[derive(Debug, Clone, PartialEq)]
+ pub(crate) struct ParsedPair {
+@@ -1165,6 +1183,43 @@ mod tests {
+ 		}
+ 	}
+ 
++	#[test]
++	fn migrated_pair_requires_matching_baseline_account_and_existing_ignore_file() {
++		let local = tempfile::tempdir().unwrap();
++		let remote = "00000000-0000-0000-0000-000000001234".parse().unwrap();
++		let definitions = [super::PairDefinition {
++			local: local.path().to_owned(),
++			mode: SyncMode::TwoWay,
++			remote_path: RemotePath("/".into()),
++			remote_root: remote,
++			ignore: vec!["hidden/".into()],
++			legacy_state_dir: PathBuf::new(),
++		}];
++		let mut records = [record(1)];
++		records[0].local_root = local
++			.path()
++			.canonicalize()
++			.unwrap()
++			.to_str()
++			.unwrap()
++			.into();
++		records[0].remote_root = remote;
++		let rules = local.path().join(".filenignore");
++		assert!(super::require_existing_pair(&records, &definitions).is_err());
++		assert!(!rules.exists());
++		std::fs::write(&rules, "other/\n").unwrap();
++		assert!(super::require_existing_pair(&records, &definitions).is_err());
++		assert_eq!(std::fs::read_to_string(&rules).unwrap(), "other/\n");
++		std::fs::write(&rules, "hidden/\n").unwrap();
++		super::require_existing_pair(&records, &definitions).unwrap();
++		records[0].first_pass_completed = false;
++		assert!(super::require_existing_pair(&records, &definitions).is_err());
++		records[0].first_pass_completed = true;
++		records[0].remote_root = Default::default();
++		assert!(super::require_existing_pair(&records, &definitions).is_err());
++		assert!(super::require_existing_pair(&[], &definitions).is_err());
++	}
++
+ 	/// The database keeps every pair any run registered; a run watches only the pairs it was given.
+ 	#[test]
+ 	fn a_run_takes_only_the_pairs_it_registered() {
+diff --git a/filen-cli/src/lib.rs b/filen-cli/src/lib.rs
+index d3e7d88..0b2bf07 100644
+--- a/filen-cli/src/lib.rs
++++ b/filen-cli/src/lib.rs
+@@ -157,6 +157,14 @@ pub(crate) struct CliArgs {
+ 	#[arg(long, global = true)]
+ 	auth_config_path: Option<String>,
+ 
++	/// Use only the classic CLI login for a non-interactive sync dry run with a separate config directory.
++	#[arg(long, conflicts_with_all = ["profile", "email", "password", "two_factor_code", "auth_config_path"])]
++	use_classic_login: bool,
++
++	/// Copy the accepted classic login once to the system keyring for this separate config dir.
++	#[arg(long, conflicts_with_all = ["use_classic_login", "profile", "email", "password", "two_factor_code", "auth_config_path"])]
++	import_classic_login: bool,
++
+ 	/// Limit concurrent API connections
+ 	#[arg(long, global = true)]
+ 	concurrency: Option<usize>,
+@@ -519,6 +527,51 @@ async fn inner_main(
+ 	let cli_args = parse_args(std::env::args_os())
+ 		.unwrap_or_else(|e| e.exit())
+ 		.args;
++	if cli_args.import_classic_login {
++		if !cli_args.no_input || !cli_args.yes || cli_args.command.is_some() {
++			return Err(ui::UI::usage_failure(
++				"--import-classic-login requires --no-input --yes and no command",
++			));
++		}
++		let config_dir = cli_args
++			.config_dir
++			.as_ref()
++			.context("--import-classic-login requires a separate --config-dir")?;
++		let classic = auth::classic_preview_data_dir(config_dir)?;
++		let config = CliConfig {
++			config_dir: config_dir.canonicalize()?,
++			config_dir_is_default: false,
++			profiles: auth::Profiles::new(config_dir, None)?,
++		};
++		auth::import_classic_login_to_keyring(
++			&config,
++			&classic,
++			&ClientConfigArgs::from(&cli_args),
++		)
++		.await?;
++		return Ok(Finished::Success);
++	}
++	let classic_login_dir = if cli_args.use_classic_login {
++		if !cli_args.no_input
++			|| !matches!(
++				cli_args.command,
++				Some(Commands::Sync(commands::sync_cmd::SyncCommands::Sync {
++					dry_run: true,
++					..
++				}))
++			) {
++			return Err(ui::UI::usage_failure(
++				"--use-classic-login requires --no-input sync --dry-run",
++			));
++		}
++		let config = cli_args
++			.config_dir
++			.as_ref()
++			.context("--use-classic-login requires a separate --config-dir")?;
++		Some(auth::classic_preview_data_dir(config)?)
++	} else {
++		None
++	};
+ 	interrupt::install().context("Failed to set up Ctrl-C")?;
+ 
+ 	// A clone, as `CommandOptions::of` borrows the whole of `cli_args` below.
+@@ -692,14 +745,18 @@ async fn inner_main(
+ 
+ 	let client_config_args = ClientConfigArgs::from(&cli_args);
+ 
+-	let mut client = auth::LazyClient::new(
+-		config.clone(),
+-		cli_args.email,
+-		cli_args.password,
+-		cli_args.two_factor_code,
+-		cli_args.auth_config_path.map(absolute_auth_config_path),
+-		client_config_args,
+-	);
++	let mut client = if let Some(dir) = classic_login_dir {
++		auth::LazyClient::from_classic_login(&config, &dir, &client_config_args).await?
++	} else {
++		auth::LazyClient::new(
++			config.clone(),
++			cli_args.email,
++			cli_args.password,
++			cli_args.two_factor_code,
++			cli_args.auth_config_path.map(absolute_auth_config_path),
++			client_config_args,
++		)
++	};
+ 
+ 	// The commands' locks are released from tasks that the runtime cancels once the CLI returns
+ 	// from here or exits, so it waits for those releases, however the commands ended.
+diff --git a/filen-mobile-native-cache/Cargo.toml b/filen-mobile-native-cache/Cargo.toml
+index ca3a15c..afec2fd 100644
+--- a/filen-mobile-native-cache/Cargo.toml
++++ b/filen-mobile-native-cache/Cargo.toml
+@@ -28,14 +28,14 @@ futures = "0.3.31"
+ uniffi = { version = "0.29.4", features = ["cli"] }
+ # Must track the libsqlite3-sys version rusqlite resolves to: `links = "sqlite3"` allows only
+ # one copy workspace-wide (filen-sdk-rs's cache pulls rusqlite 0.39).
+-libsqlite3-sys = { version = "0.37", features = ["bundled"] }
++libsqlite3-sys = { version = "0.39", features = ["bundled"] }
+ uuid = { version = "1.18.0", default-features = false }
+ chrono = { version = "0.4.41", features = ["serde"] }
+ filen-macros = { path = "../filen-macros" }
+ # `fallible_uint` restores the u64/usize ToSql/FromSql impls that rusqlite 0.38 made opt-in.
+ # `functions` registers the `uuid_text` scalar (renders a BLOB uuid as canonical text for
+ # path fallbacks / uuid-based path navigation now that uuids are stored as BLOBs).
+-rusqlite = { version = "0.39", features = [
++rusqlite = { version = "0.41", features = [
+ 	"bundled",
+ 	"fallible_uint",
+ 	"functions",
+diff --git a/filen-sdk-rs/Cargo.toml b/filen-sdk-rs/Cargo.toml
+index 09c887d..0d50e56 100644
+--- a/filen-sdk-rs/Cargo.toml
++++ b/filen-sdk-rs/Cargo.toml
+@@ -251,7 +251,7 @@ rkyv = { version = "0.8.16", features = ["uuid-1"] }
+ # wasm-pack.sh); `bundled` only affects the native libsqlite3-sys build. `fallible_uint`
+ # restores the u64/usize ToSql/FromSql impls that 0.38 made opt-in (the cache binds u64
+ # sizes/chunks throughout).
+-rusqlite = { version = "0.39", features = [
++rusqlite = { version = "0.41", features = [
+ 	"bundled",
+ 	"functions",
+ 	"uuid",
+diff --git a/filen-types/Cargo.toml b/filen-types/Cargo.toml
+index 8a92427..517b88b 100644
+--- a/filen-types/Cargo.toml
++++ b/filen-types/Cargo.toml
+@@ -14,7 +14,7 @@ hex = { package = "const-hex", version = "1.18.1", features = ["serde"] }
+ # 0.10 does its private-key arithmetic in constant time with crypto-bigint, which closes the timing
+ # side channel 0.9 had through num-bigint-dig (RUSTSEC-2023-0071).
+ rsa = "0.10.0"
+-rusqlite = { version = "0.39", optional = true, default-features = false, features = [
++rusqlite = { version = "0.41", optional = true, default-features = false, features = [
+ 	"uuid",
+ ] }
+ serde = { version = "1.0.219", features = ["serde_derive"] }

@@ -2,13 +2,14 @@ _version: 1
 
 # Menu items
 menu:
+  review_sync: "Paar in der Rust-CLI überprüfen"
   status: "Status: %{status}"
   up_to_date: "Alle Dateien synchronisiert"
   up_to_date_at: "Alle Dateien synchronisiert · %{time}"
   no_internet: "Keine Internetverbindung"
   paused_hint: "Synchronisierung pausiert"
-  files_remaining: "%{count} Dateien ausstehend..."
-  file_remaining: "1 Datei ausstehend..."
+  operations_remaining: "%{count} Vorgänge ausstehend..."
+  operation_remaining: "1 Vorgang ausstehend..."
   no_active_transfer: "Keine aktive Übertragung"
   open_local_folder: "Lokalen Ordner öffnen"
   open_web_ui: "Web-Oberfläche öffnen"
@@ -25,6 +26,7 @@ menu:
 
 # Sync states
 status:
+  attention_required: "Synchronisierung prüfen"
   starting: "Wird gestartet"
   not_logged_in: "Nicht angemeldet"
   synced: "Synchronisiert"
@@ -42,8 +44,22 @@ tooltip:
   syncing_file: "Filen - Synchronisiere 1 Datei"
   status: "Filen - %{status}"
 
+config:
+  missing: "Geben Sie rustPair für ein separates Ordnerpaar oder rustUseMainPair für Ihr Hauptordnerpaar an."
+  local: "Verwenden Sie einen absoluten Pfad zu einem vorhandenen lokalen Synchronisierungsordner ohne übergeordnete Pfadkomponenten."
+  remote: "Verwenden Sie einen absoluten Filen-Pfad ohne Verweise auf übergeordnete Ordner. Nur das Hauptordnerpaar kann das Stammverzeichnis verwenden."
+  overlap: "Wählen Sie getrennte lokale Ordner für die Rust-CLI und die klassische CLI."
+  internal: "Wählen Sie einen Synchronisierungsordner, der von den Anwendungs- und Zugangsdatenverzeichnissen von Filen getrennt ist."
+  unresolved: "Der konfigurierte Verzeichnispfad konnte nicht aufgelöst werden."
+  ambiguous: "Wählen Sie in der Konfiguration entweder rustPair oder rustUseMainPair."
+  unsafe_main: "Wählen Sie einen eigenen Synchronisierungsordner außerhalb der Systemverzeichnisse und des internen Filen-Ordners."
+  name_invalid: "FILEN_MENUBAR_CONFIG_NAME unterstützt den Wert rust-main. Lassen Sie die Variable für die Standardkonfiguration ungesetzt."
+  main_launch: "Die separate Rust-Konfiguration erfordert backend rust und rustUseMainPair true ohne ein zusätzliches rustPair."
+
 # Dialogs
 dialog:
+  session_failed: "Die CLI konnte Ihre Sitzung nicht prüfen. Bitte versuchen Sie es erneut."
+  logout_failed: "Die CLI konnte Sie nicht abmelden. Die Synchronisierung ist pausiert."
   logout_title: "Abmeldung bestätigen"
   logout_message: "Dadurch werden Sie von Filen abgemeldet und die Synchronisierung wird gestoppt. Sie können sich über das Tray-Menü erneut anmelden."
   logout_confirm: "Abmelden"
@@ -70,6 +86,9 @@ login:
   password_label: "Passwort"
   password_placeholder: "Passwort eingeben"
   persist_note: "Ihre Sitzung wird von der Filen-CLI verschlüsselt und durch den Systemschlüsselbund geschützt."
+  rust_persist_note: "Die Rust-CLI speichert diese Sitzung im Schlüsselbund des Systems."
+  rust_alternative_title: "Anmeldung über die Rust-CLI"
+  rust_alternative_note: "Dieses Konto wird von der Rust-CLI verwendet. Ihre Sitzung in der klassischen CLI wird getrennt verwaltet."
   alternative_title: "Integrierte Anmeldung"
   alternative_note: "Die Anmeldung erfolgt lokal über die mitgelieferte Filen-CLI. Eine separate CLI-Installation oder ein Terminal-Schritt ist nicht erforderlich."
   submit: "Anmelden"

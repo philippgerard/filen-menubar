@@ -4,7 +4,7 @@
 //! This keeps log files small and focused on the current session for easier debugging.
 
 use crate::config::LogLevel;
-use chrono::Local;
+use jiff::Zoned;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -58,7 +58,7 @@ fn base_dispatch(level: log::LevelFilter) -> fern::Dispatch {
         .format(|out, message, record| {
             out.finish(format_args!(
                 "[{} {} {}] {}",
-                Local::now().format("%Y-%m-%d %H:%M:%S"),
+                Zoned::now().strftime("%Y-%m-%d %H:%M:%S"),
                 record.level(),
                 record.target(),
                 message

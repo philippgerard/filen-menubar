@@ -13,9 +13,10 @@ const sha256 = bytes => createHash("sha256").update(bytes).digest("hex")
 export function installCargoAudit(repo, run = spawnSync) {
   const pins = path.join(repo, "third-party/cargo-audit")
   const source = JSON.parse(fs.readFileSync(path.join(pins, "source.json"), "utf8"))
-  assert.deepEqual(Object.keys(source).sort(), ["archiveSha256", "version"])
+  assert.deepEqual(Object.keys(source).sort(), ["archiveSha256", "rustsecRevision", "version"])
   assert.match(source.version, /^\d+\.\d+\.\d+$/)
   assert.match(source.archiveSha256, /^[a-f0-9]{64}$/)
+  assert.match(source.rustsecRevision, /^[a-f0-9]{40}$/)
   const lock = fs.readFileSync(path.join(pins, "Cargo.lock"))
   const fingerprint = sha256(JSON.stringify(source) + sha256(lock) + sha256(fs.readFileSync(script)) + process.platform + process.arch)
   const target = path.join(repo, "src-tauri/target")
@@ -48,6 +49,10 @@ export function installCargoAudit(repo, run = spawnSync) {
     invoke("tar", ["-xzf", archive, "-C", stage])
     const sourceDir = path.join(stage, `cargo-audit-${source.version}`)
     const installed = path.join(stage, "installed")
+    // rustsec's upstream gix 0.91 update eliminates heapless 0.8. Use the
+    // same cargo-lock crate for the auditor and library so their types match.
+    const upstream = `{ git = "https://github.com/rustsec/rustsec", rev = "${source.rustsecRevision}" }`
+    fs.appendFileSync(path.join(sourceDir, "Cargo.toml"), `\n[patch.crates-io]\nrustsec = ${upstream}\ncargo-lock = ${upstream}\n`)
     fs.writeFileSync(path.join(sourceDir, "Cargo.lock"), lock)
     const output = invoke("cargo", ["install", "--path", sourceDir, "--locked", "--root", installed], sourceDir)
     if (output) process.stderr.write(output)

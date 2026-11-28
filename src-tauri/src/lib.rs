@@ -16,13 +16,14 @@ pub mod state;
 use actions::ActionContext;
 use activity::{default_activity_path, ActivityHistory};
 use activity_view::ActivityCommandContext;
-use cli::{bundled_cli_version, CliManager, FilenCliRuntime};
-use config::Config;
+use cli::{CliManager, FilenCliRuntime};
+use config::{CliBackend, Config};
 use credentials::CredentialManager;
 use login::{LoginCommandContext, LoginManager};
 use state::{AppState, StateSnapshot, SyncState};
 use std::sync::Arc;
 use tauri::{path::BaseDirectory, Manager};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tokio::sync::{mpsc, watch};
 use tray::{TrayAction, TrayInterface};
 
@@ -74,7 +75,8 @@ async fn handle_tray_action(
 fn format_last_synced(snapshot: &StateSnapshot) -> Option<String> {
     snapshot
         .last_synced
-        .map(|dt| dt.format("%H:%M").to_string())
+        .as_ref()
+        .map(|dt| dt.strftime("%H:%M").to_string())
 }
 
 /// Apply a state snapshot to the tray UI
@@ -221,6 +223,12 @@ async fn status_update_loop(
                 // Update icon animation frame - only animated states need
                 // per-frame updates; idle states would just spam the tray
                 // (on Linux every update is a D-Bus round trip)
+                if config.backend == CliBackend::Rust
+                    && matches!(current_snapshot.sync_state, SyncState::Error | SyncState::Offline)
+                    && cli_manager.is_running().await {
+                    // The Rust watch owns reconnects while its process is alive.
+                    continue;
+                }
                 if is_animated_state(current_snapshot.sync_state) {
                     tray.update_icon(current_snapshot.sync_state, animation_frame);
                 }
@@ -277,14 +285,102 @@ async fn status_update_loop(
     }
 }
 
+fn selected_runtime(
+    app: &tauri::App,
+    config: &Config,
+) -> Result<FilenCliRuntime, Box<dyn std::error::Error>> {
+    if config.backend == CliBackend::Rust {
+        let command = FilenCliRuntime::rust_beta_command().ok_or_else(|| {
+            std::io::Error::other("could not determine the Rust CLI installation path")
+        })?;
+        return Ok(FilenCliRuntime::rust_beta(
+            command,
+            config.selected_rust_data_dir()?,
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    let cli_program = {
+        #[cfg(debug_assertions)]
+        {
+            let development_node = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("generated/filen-cli-node");
+            if development_node.exists() {
+                development_node
+            } else {
+                std::env::current_exe()?
+                    .parent()
+                    .and_then(std::path::Path::parent)
+                    .ok_or_else(|| {
+                        std::io::Error::other("app executable has no Contents directory")
+                    })?
+                    .join("Helpers/filen-menubar-cli")
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            std::env::current_exe()?
+                .parent()
+                .and_then(std::path::Path::parent)
+                .ok_or_else(|| std::io::Error::other("app executable has no Contents directory"))?
+                .join("Helpers/filen-menubar-cli")
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let cli_program = {
+        #[cfg(debug_assertions)]
+        {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("generated/filen-cli-node")
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            app.path()
+                .resolve("filen-cli/node", BaseDirectory::Resource)?
+        }
+    };
+    let cli_entrypoint = app
+        .path()
+        .resolve("filen-cli/filen-cli.cjs", BaseDirectory::Resource)?;
+    let cli_data_dir = CredentialManager::default_data_dir()
+        .ok_or_else(|| std::io::Error::other("could not determine the Filen CLI data directory"))?;
+    Ok(FilenCliRuntime::new(
+        cli_program,
+        cli_entrypoint,
+        cli_data_dir,
+    ))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Load configuration first (needed for log_level)
-    let config = match Config::load() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Failed to load config: {}", e);
-            Config::default()
+    let config = Config::load().and_then(|config| {
+        init_locale(&config);
+        if let Err(error) = config.ensure_sync_folder() {
+            if config.backend == CliBackend::Rust {
+                return Err(error);
+            }
+            eprintln!("Could not prepare the classic sync folder: {error}");
+        }
+        Ok(config)
+    });
+    let config = match config {
+        Ok(config) => config,
+        Err(error) => {
+            let path = Config::config_path().unwrap_or_default();
+            let message = format!("{}\n\n{}", path.display(), error);
+            eprintln!("{message}");
+            tauri::Builder::default()
+                .plugin(tauri_plugin_dialog::init())
+                .setup(move |app| {
+                    let handle = app.handle().clone();
+                    app.dialog()
+                        .message(message)
+                        .title("Filen Menubar")
+                        .kind(MessageDialogKind::Error)
+                        .show(move |_| handle.exit(1));
+                    Ok(())
+                })
+                .run(tauri::generate_context!())
+                .expect("error displaying configuration failure");
+            return;
         }
     };
 
@@ -302,21 +398,17 @@ pub fn run() {
         }
     }
 
-    // Initialize locale
-    init_locale(&config);
-
-    // Ensure sync folder exists
-    if let Err(e) = config.ensure_sync_folder() {
-        log::error!("Failed to create sync folder: {}", e);
-    }
-
     // Create app state
     let app_state = AppState::new();
     // Subscribe immediately, before any task can change state: a watch
     // receiver only sees changes made after subscription, so subscribing
     // inside the (later-spawned) status loop could miss startup transitions
     let state_rx = app_state.subscribe();
-    let activity_history = Arc::new(match default_activity_path() {
+    let activity_path = default_activity_path().map(|path| match config.backend {
+        CliBackend::Classic => path,
+        CliBackend::Rust => path.with_file_name("rust-activity-history.json"),
+    });
+    let activity_history = Arc::new(match activity_path {
         Some(path) => ActivityHistory::load_or_empty(path),
         None => {
             log::warn!(
@@ -350,66 +442,13 @@ pub fn run() {
             activity_view::handle_window_event(window, event);
         })
         .setup(move |app| {
-            #[cfg(target_os = "macos")]
-            let cli_program = {
-                #[cfg(debug_assertions)]
-                {
-                    let development_node = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("generated/filen-cli-node");
-                    if development_node.exists() {
-                        development_node
-                    } else {
-                        std::env::current_exe()?
-                            .parent()
-                            .and_then(std::path::Path::parent)
-                            .ok_or_else(|| {
-                                std::io::Error::other("app executable has no Contents directory")
-                            })?
-                            .join("Helpers/filen-menubar-cli")
-                    }
-                }
-                #[cfg(not(debug_assertions))]
-                {
-                    std::env::current_exe()?
-                        .parent()
-                        .and_then(std::path::Path::parent)
-                        .ok_or_else(|| {
-                            std::io::Error::other("app executable has no Contents directory")
-                        })?
-                        .join("Helpers/filen-menubar-cli")
-                }
-            };
-            #[cfg(target_os = "linux")]
-            let cli_program = {
-                #[cfg(debug_assertions)]
-                {
-                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("generated/filen-cli-node")
-                }
-                #[cfg(not(debug_assertions))]
-                {
-                    app.path()
-                        .resolve("filen-cli/node", BaseDirectory::Resource)?
-                }
-            };
-            let cli_entrypoint = app
-                .path()
-                .resolve("filen-cli/filen-cli.cjs", BaseDirectory::Resource)?;
-            let cli_data_dir = CredentialManager::default_data_dir().ok_or_else(|| {
-                std::io::Error::other("could not determine the Filen CLI data directory")
-            })?;
-            let credentials = Arc::new(CredentialManager::new(cli_data_dir.clone()));
+            let cli_runtime = selected_runtime(app, &config_clone)?;
+            let credentials = Arc::new(CredentialManager::for_runtime(&cli_runtime));
             credentials.ensure_data_dir()?;
-            let cli_runtime = FilenCliRuntime::new(
-                cli_program,
-                cli_entrypoint,
-                cli_data_dir.clone(),
-            );
             log::info!(
-                "Configured bundled Filen CLI {} with Node {} and entrypoint {} using data directory {}",
-                bundled_cli_version(),
+                "Selected {:?} backend at {} using {}",
+                config_clone.backend,
                 cli_runtime.command().display(),
-                cli_runtime.entrypoint().display(),
                 cli_runtime.data_dir().display()
             );
 
@@ -521,34 +560,30 @@ pub fn run() {
                 log::info!("CLI availability check complete: {}", cli_available);
 
                 let (new_state, login_state) = if !cli_available {
-                    log::error!("Bundled Filen CLI is missing or has the wrong version");
+                    log::error!("Selected Filen CLI is missing or has the wrong version");
                     (SyncState::CliNotFound, None)
                 } else {
-                    // Check for stored CLI session (a few quick file stats)
-                    log::info!("Checking credentials...");
-                    let credentials_exist = credentials_for_autostart.exists();
-                    log::info!("Credentials exist: {}", credentials_exist);
-
-                    if !credentials_exist {
-                        log::info!("No Filen CLI session found");
-                        (SyncState::NotLoggedIn, Some(false))
-                    } else if config_for_autostart.auto_start {
-                        log::info!("Found Filen CLI session, will auto-start sync");
-                        // Start with Scanning - CLI will update to Syncing when it finds deltas
-                        (SyncState::Scanning, Some(true))
-                    } else {
-                        log::info!("Found Filen CLI session, but auto_start is disabled");
-                        (SyncState::Synced, Some(true))
+                    match credentials_for_autostart.exists().await {
+                        Ok(false) => (SyncState::NotLoggedIn, Some(false)),
+                        Ok(true) if config_for_autostart.auto_start => {
+                            (SyncState::Scanning, Some(true))
+                        }
+                        Ok(true) if config_for_autostart.backend == CliBackend::Rust => {
+                            (SyncState::Paused, Some(true))
+                        }
+                        Ok(true) => (SyncState::Synced, Some(true)),
+                        Err(error) => {
+                            log::error!("Could not check the Filen session: {error}");
+                            (SyncState::Error, Some(false))
+                        }
                     }
                 };
                 // Capture auto-start intent before publishing Scanning. If a
                 // user pauses or logs out after seeing that state, stop_sync
                 // invalidates this permit and the later launch is discarded.
-                let startup_sync_permit = matches!(
-                    new_state,
-                    SyncState::Scanning | SyncState::Syncing
-                )
-                .then(|| cli_manager_for_autostart.request_sync_start());
+                let startup_sync_permit =
+                    matches!(new_state, SyncState::Scanning | SyncState::Syncing)
+                        .then(|| cli_manager_for_autostart.request_sync_start());
 
                 log::info!(
                     "Setting state to: {:?}, login_state: {:?}",
@@ -607,4 +642,24 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_synced_displays_the_recorded_local_wall_time() {
+        let snapshot = StateSnapshot {
+            last_synced: Some("2026-07-14T23:42:18[Atlantic/Reykjavik]".parse().unwrap()),
+            ..StateSnapshot::default()
+        };
+        assert_eq!(format_last_synced(&snapshot).as_deref(), Some("23:42"));
+        let snapshot = StateSnapshot {
+            last_synced: Some("2026-07-14T23:42:18[Asia/Tokyo]".parse().unwrap()),
+            ..StateSnapshot::default()
+        };
+        assert_eq!(format_last_synced(&snapshot).as_deref(), Some("23:42"));
+        assert!(format_last_synced(&StateSnapshot::default()).is_none());
+    }
 }

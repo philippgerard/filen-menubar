@@ -43,8 +43,11 @@ pub struct ActionContext<'a> {
 
 /// Open the local sync folder in the system file manager
 pub fn open_folder(config: &Config) {
-    log::info!("Opening sync folder: {:?}", config.local_path);
-    if let Err(e) = open::that(&config.local_path) {
+    let Ok((local, _)) = config.sync_paths() else {
+        return;
+    };
+    log::info!("Opening sync folder: {:?}", local);
+    if let Err(e) = open::that(local) {
         log::error!("Failed to open folder: {}", e);
     }
 }
@@ -61,16 +64,24 @@ pub fn open_web_ui() {
 pub async fn login(ctx: &ActionContext<'_>) {
     log::info!("Login requested");
 
-    if ctx.credentials.exists() {
-        log::info!("Found Filen CLI session, starting sync");
-        start_authenticated_sync(ctx).await;
-    } else {
-        log::info!("No Filen CLI session found, opening login window");
-        if let Err(error) = open_login_window(ctx.app_handle) {
-            log::error!("Failed to open login window: {error}");
+    match ctx.credentials.exists().await {
+        Ok(true) => start_authenticated_sync(ctx).await,
+        Ok(false) => {
+            if let Err(error) = open_login_window(ctx.app_handle) {
+                log::error!("Failed to open login window: {error}");
+                ctx.app_handle
+                    .dialog()
+                    .message(rust_i18n::t!("dialog.login_window_failed_message"))
+                    .title(rust_i18n::t!("dialog.login_help_title"))
+                    .kind(MessageDialogKind::Error)
+                    .blocking_show();
+            }
+        }
+        Err(error) => {
+            log::error!("Could not check the Filen session: {error}");
             ctx.app_handle
                 .dialog()
-                .message(rust_i18n::t!("dialog.login_window_failed_message"))
+                .message(rust_i18n::t!("dialog.session_failed"))
                 .title(rust_i18n::t!("dialog.login_help_title"))
                 .kind(MessageDialogKind::Error)
                 .blocking_show();
@@ -194,7 +205,17 @@ pub async fn logout(ctx: &ActionContext<'_>) {
     if confirmed {
         log::info!("Logout confirmed");
         ctx.cli_manager.stop_sync().await;
-        let _ = ctx.credentials.delete();
+        if let Err(error) = ctx.credentials.delete().await {
+            log::error!("Could not log out of Filen: {error}");
+            ctx.app_state.set_sync_state(SyncState::Paused).await;
+            ctx.app_handle
+                .dialog()
+                .message(rust_i18n::t!("dialog.logout_failed"))
+                .title(rust_i18n::t!("dialog.logout_title"))
+                .kind(MessageDialogKind::Error)
+                .blocking_show();
+            return;
+        }
         ctx.app_state.set_logged_in(false).await;
         ctx.app_state.set_sync_state(SyncState::NotLoggedIn).await;
         ctx.tray.set_login_state(Some(false));

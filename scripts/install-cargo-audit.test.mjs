@@ -14,11 +14,12 @@ function fixture(t) {
   const upstream = path.join(repo, "upstream/cargo-audit-0.23.0")
   fs.mkdirSync(pins, { recursive: true })
   fs.mkdirSync(upstream, { recursive: true })
+  fs.writeFileSync(path.join(upstream, "Cargo.toml"), '[package]\nname = "cargo-audit"\n')
   fs.writeFileSync(path.join(upstream, "Cargo.lock"), "upstream lock\n")
   fs.writeFileSync(path.join(pins, "Cargo.lock"), "reviewed lock\n")
   const archive = path.join(repo, "source.crate")
   assert.equal(spawnSync("tar", ["-czf", archive, "-C", path.dirname(upstream), "cargo-audit-0.23.0"]).status, 0)
-  const source = { version: "0.23.0", archiveSha256: createHash("sha256").update(fs.readFileSync(archive)).digest("hex") }
+  const source = { version: "0.23.0", archiveSha256: createHash("sha256").update(fs.readFileSync(archive)).digest("hex"), rustsecRevision: "a".repeat(40) }
   fs.writeFileSync(path.join(pins, "source.json"), JSON.stringify(source))
   const state = { downloads: 0, builds: 0, failBuild: false, wrongVersion: false }
   const run = (command, args, options) => {
@@ -33,6 +34,9 @@ function fixture(t) {
       // build or the archive's original lock cannot produce the reviewed tool.
       assert.ok(args.includes("--locked"))
       assert.equal(fs.readFileSync(path.join(options.cwd, "Cargo.lock"), "utf8"), fs.readFileSync(path.join(pins, "Cargo.lock"), "utf8"))
+      const manifest = fs.readFileSync(path.join(options.cwd, "Cargo.toml"), "utf8")
+      const pin = `{ git = "https://github.com/rustsec/rustsec", rev = "${source.rustsecRevision}" }`
+      assert.ok(manifest.includes(`[patch.crates-io]\nrustsec = ${pin}\ncargo-lock = ${pin}\n`))
       const bin = path.join(args[args.indexOf("--root") + 1], "bin")
       fs.mkdirSync(bin, { recursive: true })
       fs.writeFileSync(path.join(bin, "cargo-audit"), `#!${process.execPath}\nconsole.log("cargo-audit ${state.wrongVersion ? "0.22.2" : "0.23.0"}")\n`, { mode: 0o755 })

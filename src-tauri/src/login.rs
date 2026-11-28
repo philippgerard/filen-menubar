@@ -114,7 +114,11 @@ impl LoginManager {
         let email = Zeroizing::new(email);
         let password = Zeroizing::new(password);
 
-        if email.trim().is_empty() || password.is_empty() {
+        if email.trim().is_empty()
+            || password.is_empty()
+            || !is_terminal_input(&email)
+            || !is_terminal_input(&password)
+        {
             return LoginOutcome::MissingFields;
         }
 
@@ -167,7 +171,7 @@ impl LoginManager {
     async fn submit_two_factor(&self, code: String) -> LoginOutcome {
         let code = Zeroizing::new(code);
 
-        if code.trim().is_empty() {
+        if code.trim().is_empty() || !is_terminal_input(&code) {
             return LoginOutcome::MissingFields;
         }
 
@@ -231,6 +235,12 @@ impl LoginManager {
             *current = None;
         }
     }
+}
+
+// Credentials enter a terminal one field at a time. Control characters are
+// interpreted as keystrokes and can submit or cancel an unrelated prompt.
+fn is_terminal_input(value: &str) -> bool {
+    !value.chars().any(char::is_control)
 }
 
 /// Shared command context for the login webview.
@@ -312,7 +322,11 @@ pub struct LoginCopy {
 }
 
 #[tauri::command]
-pub fn login_copy() -> LoginCopy {
+pub fn login_copy(context: State<'_, LoginCommandContext>) -> LoginCopy {
+    login_copy_for_backend(context.manager.runtime.is_rust_beta())
+}
+
+fn login_copy_for_backend(rust_beta: bool) -> LoginCopy {
     LoginCopy {
         locale: rust_i18n::locale().to_string(),
         platform: std::env::consts::OS.to_string(),
@@ -323,9 +337,24 @@ pub fn login_copy() -> LoginCopy {
         email_placeholder: rust_i18n::t!("login.email_placeholder").to_string(),
         password_label: rust_i18n::t!("login.password_label").to_string(),
         password_placeholder: rust_i18n::t!("login.password_placeholder").to_string(),
-        persist_note: rust_i18n::t!("login.persist_note").to_string(),
-        alternative_title: rust_i18n::t!("login.alternative_title").to_string(),
-        alternative_note: rust_i18n::t!("login.alternative_note").to_string(),
+        persist_note: if rust_beta {
+            rust_i18n::t!("login.rust_persist_note")
+        } else {
+            rust_i18n::t!("login.persist_note")
+        }
+        .to_string(),
+        alternative_title: if rust_beta {
+            rust_i18n::t!("login.rust_alternative_title")
+        } else {
+            rust_i18n::t!("login.alternative_title")
+        }
+        .to_string(),
+        alternative_note: if rust_beta {
+            rust_i18n::t!("login.rust_alternative_note")
+        } else {
+            rust_i18n::t!("login.alternative_note")
+        }
+        .to_string(),
         submit: rust_i18n::t!("login.submit").to_string(),
         cancel: rust_i18n::t!("login.cancel").to_string(),
         authenticating: rust_i18n::t!("login.authenticating").to_string(),
@@ -491,7 +520,10 @@ impl LoginPromptDriver {
             && (self
                 .output
                 .contains("Please enter your 2FA code or recovery key:")
-                || self.output.contains("Two-factor authentication code:"))
+                || self.output.contains("Two-factor authentication code:")
+                || self
+                    .output
+                    .contains("Two-factor authentication code or recovery key:"))
         {
             self.requested_two_factor = true;
             actions.push(DriverAction::NeedsTwoFactor);
@@ -508,6 +540,13 @@ impl LoginPromptDriver {
             || self
                 .output
                 .contains("Failed to save credentials in keyring")
+            || self
+                .output
+                .contains("Failed to save the credentials in the system keyring")
+            || self.output.contains("Save an unencrypted auth config file")
+            || self
+                .output
+                .contains("The system keyring is not used in the Docker image")
         {
             self.terminal = true;
             actions.push(DriverAction::KeychainUnavailable);
@@ -517,7 +556,12 @@ impl LoginPromptDriver {
         if self
             .output
             .contains("You can delete these credentials using `filen logout`")
-            || self.output.contains("Saved credentials")
+            || (self.sent_remember
+                && self.output.split_inclusive('\n').any(|line| {
+                    line.ends_with('\n')
+                        && (line.trim_end().ends_with("✔ Saved credentials")
+                            || line.trim() == "Saved credentials")
+                }))
         {
             self.terminal = true;
             actions.push(DriverAction::Success);
@@ -560,8 +604,14 @@ fn run_login_process(
     };
 
     let mut command = CommandBuilder::new(runtime.command());
+    runtime.configure_pty(&mut command);
     for argument in runtime.common_args() {
         command.arg(argument);
+    }
+    // The Rust REPL authenticates lazily. A one-shot identity command starts
+    // the secure interactive flow and never interprets input as a REPL command.
+    if runtime.is_rust_beta() {
+        command.arg("whoami");
     }
     command.env("NO_COLOR", "1");
     command.env("TERM", "xterm-256color");
@@ -688,7 +738,9 @@ fn run_login_process(
                     }
                 }
                 DriverAction::Success => {
-                    let _ = write_input(&mut writer, "exit");
+                    if !runtime.is_rust_beta() {
+                        let _ = write_input(&mut writer, "exit");
+                    }
                     finish_with(LoginOutcome::Success, &event_tx, child, &killer_slot);
                     return;
                 }
@@ -783,12 +835,12 @@ mod tests {
 
     #[test]
     fn login_copy_reports_the_compile_target_platform() {
-        assert_eq!(login_copy().platform, std::env::consts::OS);
+        assert_eq!(login_copy_for_backend(false).platform, std::env::consts::OS);
     }
 
     #[test]
     fn login_copy_explains_the_bundled_sign_in() {
-        let copy = login_copy();
+        let copy = login_copy_for_backend(false);
 
         assert!(!copy.alternative_title.is_empty());
         assert!(copy.alternative_note.contains("Filen CLI"));
@@ -871,9 +923,55 @@ mod tests {
             vec![DriverAction::SendRemember]
         );
         assert_eq!(
-            driver.push("Saved credentials"),
+            driver.push("✔ Saved credentials\r\n"),
             vec![DriverAction::Success]
         );
+    }
+
+    #[test]
+    fn rust_cli_warns_about_lost_credentials_before_prompting_again() {
+        let mut driver = driver();
+        assert!(driver
+            .push("Saved credentials are no longer valid, please log in again\r\n")
+            .is_empty());
+        assert_eq!(driver.push("? Email: "), vec![DriverAction::SendEmail]);
+        assert_eq!(
+            driver.push("? Password: "),
+            vec![DriverAction::SendPassword]
+        );
+        assert_eq!(
+            driver.push("? Two-factor authentication code or recovery key: "),
+            vec![DriverAction::NeedsTwoFactor]
+        );
+        assert_eq!(
+            driver.push("? Keep me logged in? "),
+            vec![DriverAction::SendRemember]
+        );
+        assert!(driver.push("✔ Saved credentials").is_empty());
+        assert_eq!(driver.push("\r\n"), vec![DriverAction::Success]);
+    }
+
+    #[test]
+    fn rust_cli_never_accepts_saving_credentials_to_plaintext() {
+        for warning in [
+            "Failed to save the credentials in the system keyring",
+            "Save an unencrypted auth config file in /tmp/config instead?",
+        ] {
+            let mut driver = driver();
+            assert_eq!(
+                driver.push(warning),
+                vec![DriverAction::KeychainUnavailable]
+            );
+            assert!(driver.push("Saved credentials to /tmp/config").is_empty());
+        }
+    }
+
+    #[test]
+    fn credentials_cannot_send_extra_answers_to_terminal_prompts() {
+        assert!(!is_terminal_input("one\rtwo"));
+        assert!(!is_terminal_input("one\ntwo"));
+        assert!(!is_terminal_input("secret\x1b"));
+        assert!(is_terminal_input(" password with spaces "));
     }
 
     #[test]
@@ -984,6 +1082,40 @@ IFS= read -r command
             "the fake interactive CLI should reach persisted-session success"
         );
         handle.join().expect("login worker should stop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rust_login_uses_the_isolated_identity_command_and_keyring_prompt() {
+        let (_dir, fake) = fake_cli(
+            r#"#!/bin/sh
+[ "$1" = "--skip-update" ] && [ "$2" = "--no-log-file" ] || exit 1
+[ "$3" = "--config-dir" ] && [ "$4" -ef . ] || exit 1
+[ "$5" = "whoami" ] && [ "$#" = 5 ] || exit 1
+[ "$FILEN_CLI_TESTING_DISABLE_AUTODETECTED_AUTH_CONFIG" = 1 ] || exit 1
+printf '? Email: '
+IFS= read -r email
+printf '? Password: '
+IFS= read -r password
+printf '? Two-factor authentication code or recovery key: '
+IFS= read -r code
+[ "$code" = 123456 ] || exit 1
+printf '? Keep me logged in? [Y/n] '
+IFS= read -r keep
+[ "$keep" = y ] || exit 1
+printf '✔ Saved credentials\n'
+"#,
+        );
+        std::fs::create_dir(fake.data_dir()).unwrap();
+        let runtime =
+            FilenCliRuntime::rust_beta(fake.command().to_owned(), fake.data_dir().to_owned());
+        let (input, mut events, worker) = run_fake_cli(runtime);
+        assert_eq!(events.blocking_recv(), Some(LoginOutcome::NeedsTwoFactor));
+        input
+            .send(LoginInput::TwoFactor(Zeroizing::new("123456".into())))
+            .unwrap();
+        assert_eq!(events.blocking_recv(), Some(LoginOutcome::Success));
+        worker.join().unwrap();
     }
 
     #[cfg(unix)]

@@ -1,7 +1,8 @@
 use crate::error::ConfigError;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 /// Synchronization mode for the Filen CLI
@@ -123,10 +124,34 @@ impl FromStr for LogLevel {
     }
 }
 
+/// Backend selection is explicit. Existing configurations use the bundled classic CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CliBackend {
+    #[default]
+    Classic,
+    Rust,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RustPair {
+    pub local_path: PathBuf,
+    pub remote_path: String,
+}
+
 /// Application configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
+    #[serde(default)]
+    pub backend: CliBackend,
+    /// Separate roots for the beta. Selecting a backend alone must never migrate a classic pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_pair: Option<RustPair>,
+    /// With the Rust backend, watch the configured main pair in its own state directory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rust_use_main_pair: bool,
     /// Local path to sync
     pub local_path: PathBuf,
     /// Remote path on Filen (usually "/")
@@ -183,6 +208,9 @@ impl Default for Config {
             .unwrap_or_else(|| PathBuf::from("~/Filen"));
 
         Self {
+            backend: CliBackend::Classic,
+            rust_pair: None,
+            rust_use_main_pair: false,
             local_path,
             remote_path: "/".to_string(),
             sync_mode: SyncMode::default(),
@@ -196,21 +224,46 @@ impl Default for Config {
     }
 }
 
+const RUST_MAIN_CONFIG_FILE: &str = "config.rust-main.json";
+
+fn config_file_name(name: Option<&OsStr>) -> Result<&'static str, ConfigError> {
+    match name {
+        None => Ok("config.json"),
+        Some(name) if name == "rust-main" => Ok(RUST_MAIN_CONFIG_FILE),
+        Some(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            rust_i18n::t!("config.name_invalid").to_string(),
+        )
+        .into()),
+    }
+}
+
 impl Config {
     /// Get the config file path
     pub fn config_path() -> Result<PathBuf, ConfigError> {
         let config_dir = dirs::config_dir().ok_or(ConfigError::NoConfigDir)?;
         let app_config_dir = config_dir.join("filen-menubar");
-        Ok(app_config_dir.join("config.json"))
+        let name = std::env::var_os("FILEN_MENUBAR_CONFIG_NAME");
+        Ok(app_config_dir.join(config_file_name(name.as_deref())?))
     }
 
     /// Load config from disk, or create default if not exists
     pub fn load() -> Result<Self, ConfigError> {
         let path = Self::config_path()?;
 
-        if path.exists() {
+        let main_launch = path.file_name() == Some(OsStr::new(RUST_MAIN_CONFIG_FILE));
+        if main_launch || path.exists() {
             let contents = std::fs::read_to_string(&path)?;
             let config: Config = serde_json::from_str(&contents)?;
+            if main_launch
+                && (config.backend != CliBackend::Rust
+                    || !config.rust_use_main_pair
+                    || config.rust_pair.is_some())
+            {
+                return Err(ConfigError::InvalidRustPair(
+                    rust_i18n::t!("config.main_launch").to_string(),
+                ));
+            }
             Ok(config)
         } else {
             let config = Config::default();
@@ -233,27 +286,130 @@ impl Config {
         Ok(())
     }
 
-    /// Get the sync folder path, creating it if necessary
-    pub fn ensure_sync_folder(&self) -> Result<PathBuf, ConfigError> {
-        if !self.local_path.exists() {
-            std::fs::create_dir_all(&self.local_path)?;
+    pub fn rust_data_dir() -> Result<PathBuf, ConfigError> {
+        let dir = dirs::config_dir().ok_or(ConfigError::NoConfigDir)?;
+        Ok(dir.join("filen-menubar").join("rust-cli"))
+    }
+
+    pub fn selected_rust_data_dir(&self) -> Result<PathBuf, ConfigError> {
+        let dir = Self::rust_data_dir()?;
+        if self.backend == CliBackend::Rust && self.rust_use_main_pair {
+            Ok(dir.with_file_name("rust-cli-main"))
+        } else {
+            Ok(dir)
         }
-        Ok(self.local_path.clone())
     }
 
-    /// Get the path for the generated syncPairs.json file
-    /// Stored in filen-menubar's config directory to avoid conflicts with CLI's own config
+    pub fn sync_paths(&self) -> Result<(&Path, &str), ConfigError> {
+        match self.backend {
+            CliBackend::Classic => Ok((&self.local_path, &self.remote_path)),
+            CliBackend::Rust if self.rust_use_main_pair => {
+                if self.rust_pair.is_some() {
+                    return Err(ConfigError::InvalidRustPair(
+                        rust_i18n::t!("config.ambiguous").to_string(),
+                    ));
+                }
+                Ok((&self.local_path, &self.remote_path))
+            }
+            CliBackend::Rust => {
+                let pair = self.rust_pair.as_ref().ok_or_else(|| {
+                    ConfigError::InvalidRustPair(rust_i18n::t!("config.missing").to_string())
+                })?;
+                Ok((&pair.local_path, &pair.remote_path))
+            }
+        }
+    }
+
+    fn validate_rust_pair(&self) -> Result<(), ConfigError> {
+        let (local, remote) = self.sync_paths()?;
+        if !local.is_absolute()
+            || !local.is_dir()
+            || local
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(ConfigError::InvalidRustPair(
+                rust_i18n::t!("config.local").to_string(),
+            ));
+        }
+        if !remote.starts_with('/')
+            || remote.split('/').any(|part| part == "." || part == "..")
+            || (remote.split('/').all(str::is_empty) && !(self.rust_use_main_pair && remote == "/"))
+        {
+            return Err(ConfigError::InvalidRustPair(
+                rust_i18n::t!("config.remote").to_string(),
+            ));
+        }
+        let local = local.canonicalize()?;
+        if self.rust_use_main_pair {
+            if unsafe_main_root(&local)
+                || remote.split('/').find(|s| !s.is_empty()) == Some(".filen")
+            {
+                return Err(ConfigError::InvalidRustPair(
+                    rust_i18n::t!("config.unsafe_main").to_string(),
+                ));
+            }
+        } else {
+            let classic = match self.local_path.strip_prefix("~") {
+                Ok(suffix) => dirs::home_dir()
+                    .ok_or(ConfigError::NoConfigDir)?
+                    .join(suffix),
+                Err(_) => std::path::absolute(&self.local_path)?,
+            };
+            if directories_overlap(&local, &classic)? {
+                return Err(ConfigError::InvalidRustPair(
+                    rust_i18n::t!("config.overlap").to_string(),
+                ));
+            }
+        }
+        let protected = [
+            dirs::config_dir().map(|p| p.join("filen-menubar")),
+            dirs::data_local_dir().map(|p| p.join("filen-menubar")),
+            dirs::config_dir().map(|p| p.join("filen-cli")),
+            dirs::home_dir().map(|p| p.join(".filen-cli")),
+        ];
+        for dir in protected.into_iter().flatten() {
+            if directories_overlap(&local, &dir)? {
+                return Err(ConfigError::InvalidRustPair(
+                    rust_i18n::t!("config.internal").to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The classic backend creates its folder. An experimental pair is always explicit.
+    pub fn ensure_sync_folder(&self) -> Result<PathBuf, ConfigError> {
+        let (local, _) = self.sync_paths()?;
+        if self.backend == CliBackend::Rust {
+            self.validate_rust_pair()?;
+        } else {
+            std::fs::create_dir_all(local)?;
+        }
+        Ok(local.to_owned())
+    }
+
     pub fn sync_pairs_path() -> Result<PathBuf, ConfigError> {
-        let config_dir = dirs::config_dir().ok_or(ConfigError::NoConfigDir)?;
-        let app_config_dir = config_dir.join("filen-menubar");
-        Ok(app_config_dir.join("syncPairs.json"))
+        Ok(Self::config_path()?.with_file_name("syncPairs.json"))
     }
 
-    /// Generate and write the syncPairs.json file for the Filen CLI
     pub fn write_sync_pairs(&self) -> Result<PathBuf, ConfigError> {
+        let path = match self.backend {
+            CliBackend::Classic => Self::sync_pairs_path()?,
+            CliBackend::Rust => self.selected_rust_data_dir()?.join("syncPairs.json"),
+        };
+        self.write_sync_pairs_to(&path)?;
+        Ok(path)
+    }
+
+    fn write_sync_pairs_to(&self, path: &Path) -> Result<(), ConfigError> {
+        if self.backend == CliBackend::Rust {
+            self.validate_rust_pair()?;
+        }
+        let (local, remote) = self.sync_paths()?;
         let sync_pair = SyncPair {
-            local: self.local_path.to_string_lossy().to_string(),
-            remote: self.remote_path.clone(),
+            local: local.to_string_lossy().into_owned(),
+            remote: remote.to_owned(),
             sync_mode: self.sync_mode,
             alias: Some("filen-menubar".to_string()),
             disable_local_trash: false,
@@ -262,7 +418,6 @@ impl Config {
         };
 
         let pairs = vec![sync_pair];
-        let path = Self::sync_pairs_path()?;
 
         // Ensure parent directory exists
         if let Some(parent) = path.parent() {
@@ -270,14 +425,187 @@ impl Config {
         }
 
         let contents = serde_json::to_string_pretty(&pairs)?;
-        std::fs::write(&path, contents)?;
-        Ok(path)
+        std::fs::write(path, contents)?;
+        Ok(())
     }
+}
+
+/// Production roots may live on external volumes. Exclude OS trees and the
+/// whole home directory regardless of where Menubar stores its configuration.
+fn unsafe_main_root(local: &Path) -> bool {
+    let system_dirs = [
+        "/System",
+        "/Library",
+        "/Applications",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/etc",
+        "/private/etc",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/boot",
+        "/run",
+        "/var/db",
+        "/private/var/db",
+    ];
+    local.parent().is_none()
+        || local
+            .iter()
+            .any(|part| part == ".filen.trash.local" || part == ".filen-sync-trash")
+        || dirs::home_dir()
+            .and_then(|dir| dir.canonicalize().ok())
+            .is_some_and(|home| home.starts_with(local))
+        || system_dirs.iter().any(|root| local.starts_with(root))
+}
+
+/// Compare an existing, canonical test folder with a possibly new application
+/// or classic folder. Resolve the existing prefix so symlink aliases compare equal.
+fn directories_overlap(local: &Path, other: &Path) -> Result<bool, ConfigError> {
+    let ancestor = other
+        .ancestors()
+        .find(|path| path.exists())
+        .ok_or_else(|| {
+            ConfigError::InvalidRustPair(rust_i18n::t!("config.unresolved").to_string())
+        })?;
+    let other = ancestor
+        .canonicalize()?
+        .join(other.strip_prefix(ancestor).expect("path ancestor"));
+    Ok(local.starts_with(&other) || other.starts_with(local))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classic_is_the_default_for_new_and_existing_configs() {
+        assert_eq!(Config::default().backend, CliBackend::Classic);
+        let json =
+            r#"{"localPath":"/classic","remotePath":"/","syncMode":"twoWay","autoStart":true}"#;
+        let classic = serde_json::from_str::<Config>(json).unwrap();
+        assert_eq!(classic.backend, CliBackend::Classic);
+        assert_eq!(classic.sync_paths().unwrap(), (Path::new("/classic"), "/"));
+        assert!(serde_json::from_value::<CliBackend>("typo".into()).is_err());
+    }
+
+    #[test]
+    fn selecting_rust_writes_only_the_explicit_test_pair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path().join("classic");
+        let beta = tmp.path().join("beta");
+        std::fs::create_dir(&local).unwrap();
+        std::fs::create_dir(&beta).unwrap();
+        let mut config = Config {
+            backend: CliBackend::Rust,
+            local_path: local.clone(),
+            ignore: vec!["*.log".into()],
+            ..Config::default()
+        };
+        let pairs = tmp.path().join("syncPairs.json");
+        assert!(config.write_sync_pairs_to(&pairs).is_err());
+        assert!(!pairs.exists());
+        config.rust_pair = Some(RustPair {
+            local_path: beta.clone(),
+            remote_path: "/trial".into(),
+        });
+        config.write_sync_pairs_to(&pairs).unwrap();
+        let output: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&pairs).unwrap()).unwrap();
+        assert_eq!(output[0]["local"], beta.to_str().unwrap());
+        assert_eq!(output[0]["remote"], "/trial");
+        assert_eq!(output[0]["ignore"][0], "*.log");
+        config.backend = CliBackend::Classic;
+        assert_eq!(config.sync_paths().unwrap(), (local.as_path(), "/"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn experimental_pair_rejects_overlaps_and_drive_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let classic = tmp.path().join("classic");
+        let nested = classic.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&classic, &alias).unwrap();
+        let beta = tmp.path().join("beta");
+        std::fs::create_dir(&beta).unwrap();
+        for (path, remote) in [
+            (&classic, "/test"),
+            (&nested, "/test"),
+            (&alias, "/test"),
+            (&tmp.path().to_path_buf(), "/test"),
+            (&beta, "/"),
+            (&beta, "/test/.."),
+        ] {
+            let config = Config {
+                backend: CliBackend::Rust,
+                local_path: classic.clone(),
+                rust_pair: Some(RustPair {
+                    local_path: path.clone(),
+                    remote_path: remote.into(),
+                }),
+                ..Config::default()
+            };
+            assert!(config.ensure_sync_folder().is_err(), "{path:?} {remote}");
+        }
+    }
+
+    #[test]
+    fn config_name_is_a_fixed_selector() {
+        assert_eq!(config_file_name(None).unwrap(), "config.json");
+        assert_eq!(
+            config_file_name(Some(OsStr::new("rust-main"))).unwrap(),
+            "config.rust-main.json"
+        );
+        for invalid in ["", "main", "../config", "/tmp/config.json"] {
+            assert!(config_file_name(Some(OsStr::new(invalid))).is_err());
+        }
+    }
+
+    #[test]
+    fn main_pair_requires_an_existing_dedicated_root_and_unambiguous_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("main");
+        std::fs::create_dir(&folder).unwrap();
+        let mut config = Config {
+            backend: CliBackend::Rust,
+            rust_use_main_pair: true,
+            local_path: folder.clone(),
+            remote_path: "/".into(),
+            ..Config::default()
+        };
+        assert_eq!(config.ensure_sync_folder().unwrap(), folder);
+        for remote in ["", "relative", "///", "/../main", "/.filen/private"] {
+            config.remote_path = remote.into();
+            assert!(config.ensure_sync_folder().is_err(), "accepted {remote}");
+        }
+        config.remote_path = "/Projects".into();
+        assert!(config.ensure_sync_folder().is_ok());
+        for local in [
+            temp.path().join("missing"),
+            folder.join(".."),
+            PathBuf::from("/"),
+            PathBuf::from("/usr"),
+            dirs::home_dir().unwrap(),
+        ] {
+            config.local_path = local.clone();
+            assert!(config.ensure_sync_folder().is_err(), "accepted {local:?}");
+        }
+        let trash = folder.join(".filen-sync-trash");
+        std::fs::create_dir(&trash).unwrap();
+        config.local_path = trash;
+        assert!(config.ensure_sync_folder().is_err());
+        config.local_path = folder.clone();
+        config.rust_pair = Some(RustPair {
+            local_path: folder,
+            remote_path: "/test".into(),
+        });
+        assert!(config.sync_paths().is_err());
+    }
 
     // ==================== SyncMode tests ====================
 
@@ -450,6 +778,9 @@ mod tests {
     #[test]
     fn test_config_serde_roundtrip() {
         let config = Config {
+            backend: CliBackend::Classic,
+            rust_pair: None,
+            rust_use_main_pair: false,
             local_path: PathBuf::from("/home/user/MySyncFolder"),
             remote_path: "/Documents".to_string(),
             sync_mode: SyncMode::LocalToCloud,
@@ -478,6 +809,9 @@ mod tests {
     #[test]
     fn test_config_camel_case_serialization() {
         let config = Config {
+            backend: CliBackend::Classic,
+            rust_pair: None,
+            rust_use_main_pair: false,
             local_path: PathBuf::from("/test"),
             remote_path: "/".to_string(),
             sync_mode: SyncMode::TwoWay,
@@ -511,6 +845,9 @@ mod tests {
     #[test]
     fn test_config_locale_skipped_when_none() {
         let config = Config {
+            backend: CliBackend::Classic,
+            rust_pair: None,
+            rust_use_main_pair: false,
             local_path: PathBuf::from("/test"),
             remote_path: "/".to_string(),
             sync_mode: SyncMode::TwoWay,
@@ -529,6 +866,9 @@ mod tests {
     #[test]
     fn test_config_locale_included_when_some() {
         let config = Config {
+            backend: CliBackend::Classic,
+            rust_pair: None,
+            rust_use_main_pair: false,
             local_path: PathBuf::from("/test"),
             remote_path: "/".to_string(),
             sync_mode: SyncMode::TwoWay,
@@ -601,6 +941,9 @@ mod tests {
 
         // Create a config with custom values
         let original_config = Config {
+            backend: CliBackend::Classic,
+            rust_pair: None,
+            rust_use_main_pair: false,
             local_path: PathBuf::from("/custom/sync/path"),
             remote_path: "/MyFolder".to_string(),
             sync_mode: SyncMode::LocalBackup,
@@ -635,6 +978,9 @@ mod tests {
         let sync_path = temp_dir.path().join("new_sync_folder");
 
         let config = Config {
+            backend: CliBackend::Classic,
+            rust_pair: None,
+            rust_use_main_pair: false,
             local_path: sync_path.clone(),
             remote_path: "/".to_string(),
             sync_mode: SyncMode::TwoWay,
@@ -663,6 +1009,9 @@ mod tests {
         std::fs::create_dir_all(&sync_path).unwrap();
 
         let config = Config {
+            backend: CliBackend::Classic,
+            rust_pair: None,
+            rust_use_main_pair: false,
             local_path: sync_path.clone(),
             remote_path: "/".to_string(),
             sync_mode: SyncMode::TwoWay,

@@ -9,13 +9,14 @@ A lightweight, native menubar/system tray application for [Filen.io](https://fil
 - **Tray-first interface** - Stays out of the Dock/taskbar; the only app window is the optional sign-in flow
 - **In-app login** - Sign in, complete two-factor authentication, and persist the Filen CLI session without opening a terminal
 - **CLI-owned credentials** - Credentials are sent to the bundled CLI through a pseudo-terminal, never through process arguments, environment variables, or application logs
-- **Real-time sync status** - Shows current sync state with live file count updates
+- **Real-time sync status** - Shows current sync state with live pending-operation counts
 - **Live menu updates** - Menu items update in-place without closing the menu
 - **Recent activity** - Review the latest uploads, downloads, removals, and other file operations
 - **Native platform styling** - A macOS-style login window on macOS and a KDE/Plasma-style window on Linux
 - **Cross-platform tray support** - Tauri's native tray on macOS and StatusNotifierItem (SNI) via `ksni` on Linux
 - **Auto-sync** - Optionally start syncing on launch
 - **Bundled sync engine** - Ships a pinned classic CLI patched with the newer Filen sync engine's memory fixes
+- **Optional Rust sync engine** - [Enable the Rust backend](#optional-rust-cli-beta) for a separate pair, or use it with a previously verified main pair
 - **Logout confirmation** - Prevents accidental logout with a confirmation dialog
 - **Update check** - Manually check GitHub for a newer release from the tray menu
 
@@ -23,7 +24,7 @@ A lightweight, native menubar/system tray application for [Filen.io](https://fil
 
 ### Bundled Filen CLI
 
-No separate Filen CLI or Node.js runtime is required after installation. The
+The default backend requires no separate Filen CLI or Node.js installation. The
 app bundles `v0.0.39-menubar.2`: a focused build of classic CLI v0.0.39 with
 `@filen/sync` v0.3.7 and `@filen/sdk` v0.4.2. It runs on an app-owned copy of
 the official Node.js v24.22.3 runtime. Neither the helper nor this Node.js
@@ -50,6 +51,158 @@ again. Do not run an older continuous-sync CLI against the same sync pair while
 Filen Menubar is running. Its compact sync cache is isolated under `state/v3`,
 leaving an older classic CLI's `state/v2` cache untouched for rollback. The
 first patched run therefore performs a full tree scan.
+
+### Rust CLI preview on a copy
+
+For a first rehearsal with real file contents, leave Filen Menubar on classic.
+The preview runs separately from the tray app. It copies the selected local
+sample into a private temporary directory and asks the Rust CLI for a single
+two-way plan using `--dry-run`. It uses a fresh sync database and
+never passes the original local folder to the sync engine. Even in dry-run
+mode Filen registers a pair and can update `.filenignore`. Both writes go
+to the temporary workspace.
+
+1. Use synthetic files or an independently backed-up sample. Prepare an
+   **existing disposable remote folder** below the drive root. A separate test
+   account limits the files the CLI can access. When using your regular account,
+   the selected folder limits the sync plan and the login retains its usual
+   account permissions.
+2. Build the pinned helper in the checkout.
+
+   ```sh
+   bash scripts/setup-rust-cli.sh "$PWD/src-tauri/target/rust-cli-preview/bin"
+   ```
+
+3. When you are ready to test, run the following in a terminal, substituting
+   the two sample paths. This is the first step that reads the sample and
+   connects to Filen.
+
+   ```sh
+   npm run preview:rust-cli -- "/absolute/path/to/local sample" "/remote-test-copy"
+   ```
+
+   If Filen Menubar already has a saved classic login, you can explicitly use it
+   for this single preview. The helper reads the saved session through the
+   system keyring. macOS may ask you to allow access. If the session is
+   unavailable, the command stops.
+
+   ```sh
+   npm run preview:rust-cli -- --use-classic-login "/absolute/path/to/local sample" "/remote-test-copy"
+   ```
+
+The terminal prints the JSON plan. Review the proposed uploads, downloads,
+moves, deletions and conflicts. A fresh baseline models a first sync, so
+the plan cannot predict how a migrated classic baseline would reconcile the
+same files. The preview has no apply option and removes its temporary workspace
+when it finishes, fails, or is cancelled with Ctrl-C. Choose a sample containing
+only regular files and directories. Allow disk space for a full copy on
+filesystems without copy-on-write cloning.
+
+To preview an existing Classic pair, pass its Menubar settings file. On macOS, use the following command.
+
+```sh
+npm run preview:rust-cli -- --main-config "$HOME/Library/Application Support/filen-menubar/config.json"
+```
+
+This previews the configured local and remote paths, including the Filen drive
+root, with the saved Classic login, sync mode, ignore rules and dotfile setting.
+It uses a temporary local copy and a fresh sync database. A file present on
+only one side can appear as a new transfer even if it was previously deleted
+on the other side. `adopt_baseline` records agreement and transfers no bytes.
+The JSON plan can contain private filenames. For a large pair, place the
+temporary copy on a filesystem with sufficient free space.
+
+### Optional Rust CLI beta
+
+Classic is the default for new installations and upgrades. To enable Rust,
+use a Menubar build that supports the `backend` setting and the matching
+helper from the same source revision. For a release that predates this setting,
+[build Menubar from source](#building-from-source). The helper installer supports
+Apple silicon macOS and x86_64 Linux.
+
+#### Enable Rust for a test pair
+
+1. From the matching Menubar checkout, install the pinned Filen Rust CLI for
+   your user. Run the installer without an output path so Menubar can find it.
+
+   ```sh
+   bash scripts/setup-rust-cli.sh
+   ```
+
+   The installer downloads the pinned toolchain and prints the installed helper
+   path. It requires Xcode Command Line Tools on macOS, or a C/C++ compiler,
+   CMake, Clang, pkg-config and D-Bus development headers on Linux.
+2. Create a disposable local folder outside your Classic sync folder and a
+   disposable remote folder below the Filen drive root, for example
+   `/filen-test`. Use a test account or a dedicated folder in your own account.
+   The first sync can change files on both sides. Filen recommends disposable
+   data for its [public beta](https://filen.io/hub/the-new-filen-web-app-and-cli-are-now-in-public-beta/).
+   To inspect proposed changes first, use the [preview on a copy](#rust-cli-preview-on-a-copy).
+3. Open **Settings...** in the tray. Merge these two fields into the existing
+   `config.json` object, preserving its top-level paths and other settings.
+   Replace the example local path with the full path of the folder you created.
+
+   ```json
+   {
+     "backend": "rust",
+     "rustPair": {
+       "localPath": "/absolute/path/to/filen-test",
+       "remotePath": "/filen-test"
+     }
+   }
+   ```
+
+4. Save the file, choose **Quit** in the tray, and relaunch Filen Menubar.
+   Choose **Login...** and sign in to the account containing the remote
+   folder. Completing sign-in starts the test pair. On later launches,
+   `autoStart` controls whether to resume automatically. Choose **Resume Syncing**
+   if the tray shows **Paused**.
+5. **Open Local Folder** should open the test folder. After a clean pass the tray
+   shows **Synced**. If it shows **Sync Backend Missing**, rerun step 1 from the
+   checkout that matches your Menubar build, then relaunch.
+
+The Rust backend uses its own keyring entry, sync database, generated pair file
+and Recent Activity history. The app never imports the classic pair's baseline:
+the 0.3.1 importer expects `state/v2`, while Menubar records its current classic
+baseline in `state/v3`. The beta pair uses the configured `syncMode`, `ignore`
+and `excludeDotFiles`. The Rust CLI adds ignore rules to the test folder's
+`.filenignore`; removing a rule from settings also requires removing it there.
+
+The tray reports completed uploads and downloads, transfer progress, and passes
+that need attention. The app never auto-approves held deletions or conflicts.
+To inspect a held pair, pause syncing to release the database lock. Use the
+installed Rust CLI with `--skip-update --config-dir "<directory>" list-sync-conflicts filen-menubar`
+to inspect conflicts or `sync --dry-run` to inspect the proposed operations.
+The directory is `rust-cli` beside Menubar's `config.json`. A dry run registers
+the pair and may update `.filenignore`. Only use it with test data.
+
+To return to classic, quit the app, change `backend` to `"classic"` (or remove
+the field), and relaunch. The original top-level paths and classic session will
+be used again.
+
+#### Use a previously verified main pair
+
+Set `"backend": "rust"` and `"rustUseMainPair": true` to watch the configured
+`localPath` and `remotePath`, including the account root. Omit `rustPair`.
+This setting resumes a completed **Rust** baseline for those exact paths, account
+and sync mode in `rust-cli-main/sync-engine.db` beside the Menubar configuration.
+A Classic v3 database or the temporary preview cannot supply that baseline.
+If this is your first Rust run, use the test-pair instructions above. For a
+migrated main pair, keep a recovery copy and stop the Classic writer before
+checking the final plan. The Rust watcher checks the existing pair and the
+configured local ignore rules on every start.
+
+To reuse an existing Classic login, invoke the installed Rust helper once with
+`--skip-update --config-dir "<rust-cli-main>" --no-input --yes --import-classic-login`.
+It saves the session in the OS keyring. With the completed baseline and pair file
+in place, check the plan with
+`--skip-update --config-dir "<rust-cli-main>" --no-input --json sync --require-existing-pair --dry-run "<rust-cli-main>/syncPairs.json"`.
+The guarded command requires existing roots and leaves the local ignore file intact.
+
+A dedicated launcher can set `FILEN_MENUBAR_CONFIG_NAME=rust-main` to use
+`config.rust-main.json` for this pair. Set `autoStart` to true in that file
+and false in the Classic launcher's `config.json`. Returning to Classic after
+Rust has synced requires reconciling its older baseline with both current trees.
 
 ### Build Dependencies
 
@@ -261,7 +414,8 @@ npm run tauri build
 Configuration is stored in a JSON file:
 
 - **macOS:** `~/Library/Application Support/filen-menubar/config.json`
-- **Linux:** `~/.config/filen-menubar/config.json`
+- **Linux:** `~/.config/filen-menubar/config.json`, or
+  `$XDG_CONFIG_HOME/filen-menubar/config.json` when configured
 
 ### Options
 
@@ -281,6 +435,9 @@ Configuration is stored in a JSON file:
 
 | Option | Description | Default |
 |--------|-------------|---------|
+| `backend` | Selected CLI, `classic` or `rust`. See [Rust setup](#optional-rust-cli-beta). | `classic` |
+| `rustPair` | Explicit local and remote test paths for the Rust CLI | Unset |
+| `rustUseMainPair` | Watch the configured main paths using a completed Rust baseline | `false` |
 | `localPath` | Local folder to sync | `~/Filen` |
 | `remotePath` | Remote Filen path | `/` |
 | `syncMode` | Sync direction: `twoWay`, `localToCloud`, `cloudToLocal`, `localBackup`, or `cloudBackup` | `twoWay` |
@@ -323,13 +480,13 @@ sync root are stored. Use **Clear** in the activity window to remove the history
 3. **Sign in:** Enter your Filen credentials and, when required, your two-factor code
 4. **Sync:** The login window closes and syncing starts automatically
 
-The app uses its bundled backend for authentication as well as syncing, so the
+The app uses the selected backend for authentication and syncing, so the
 tray login is the supported sign-in path.
 
 ### Login Security
 
 The sign-in screen is a local page bundled with Filen Menubar, not a hosted
-Filen website. The app starts its bundled Filen CLI in a pseudo-terminal and
+Filen website. The app starts the selected Filen CLI in a pseudo-terminal and
 responds to its normal interactive prompts:
 
 - The CLI receives email, password, and two-factor codes through its standard
@@ -337,8 +494,7 @@ responds to its normal interactive prompts:
 - Rust-side secret buffers are zeroed after use, and credentials are never
   written to application logs.
 - Filen Menubar answers `y` to the CLI's **Keep me logged in?** prompt. The CLI
-  encrypts the saved session and protects its encryption key with macOS
-  Keychain or the Linux Secret Service.
+  protects the persisted login using macOS Keychain or the Linux Secret Service.
 - If secure system storage is unavailable, the app refuses the CLI's plaintext-storage fallback.
 
 For two-factor-enabled accounts, Filen may send one failed-login alert followed
@@ -350,7 +506,7 @@ bundled login uses that same upstream authentication flow.
 
 ```
 Status: Synced
-Up to date              ← Shows "X files remaining..." when syncing
+Up to date              ← Shows "X operations remaining..." when syncing
 ─────────────
 Open Local Folder       → Opens your local sync folder in Finder/file manager
 Open Web UI             → Opens Filen web interface in browser
@@ -468,9 +624,8 @@ The app runs the Filen CLI with `--verbose` flag to get JSON event output. Key e
 
 ## Known Limitations
 
-- **CLI lineage:** The bundled backend remains the classic TypeScript CLI, run
-  by its app-owned Node.js runtime. The Rust rewrite is not a drop-in
-  replacement for the current continuous-sync event integration.
+- **Rust beta:** Migrating an existing Classic pair requires a separately
+  verified Rust baseline. The app cannot import the Classic v3 state.
 - **Backend scope:** The focused helper includes the sync and interactive-login
   surfaces used by Filen Menubar. It does not bundle the classic CLI's
   filesystem utilities, drive, S3, or WebDAV servers.

@@ -40,6 +40,9 @@ pub type Result<T> = std::result::Result<T, AppError>;
 /// Configuration-related errors
 #[derive(Error, Debug)]
 pub enum ConfigError {
+    #[error("{0}")]
+    InvalidRustPair(String),
+
     #[error("Failed to get config directory")]
     NoConfigDir,
 
