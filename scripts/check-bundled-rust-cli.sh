@@ -18,9 +18,16 @@ case "$(uname -s)" in
         licenses="$root/usr/lib/Filen Menubar/licenses/filen-cli-rs"
         rpm="$(realpath "${2:?pass the RPM package}")"
         mkdir "$scratch/rpm"
-        (cd "$scratch/rpm" && rpm2cpio "$rpm" | cpio --quiet -idm)
+        # Ubuntu 22.04's rpm2cpio requires an archive-size tag that Tauri omits.
+        # Verify the payload digest, then let libarchive extract it.
+        rpm --checksig --nosignature "$rpm"
+        bsdtar -xf "$rpm" -C "$scratch/rpm"
         rpm_cli="$scratch/rpm/usr/lib/Filen Menubar/filen-cli/filen-cli-rs"
-        [[ "$(stat -c %a "$rpm_cli")" == 755 ]]
+        rpm_mode="$(stat -c %a "$rpm_cli")"
+        if [[ "$rpm_mode" != 755 ]]; then
+            echo "Unexpected RPM Rust helper mode: $rpm_mode (expected 755)" >&2
+            exit 1
+        fi
         cmp "$cli" "$rpm_cli"
         diff -r "$licenses" "$scratch/rpm/usr/lib/Filen Menubar/licenses/filen-cli-rs"
         ;;
