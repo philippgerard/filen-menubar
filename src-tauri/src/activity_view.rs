@@ -287,20 +287,6 @@ pub async fn persist_activity_updates(
     }
 }
 
-/// Keep the reusable activity window alive when its title-bar close button is used.
-pub fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
-    if window.label() != "activity" {
-        return;
-    }
-
-    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-        api.prevent_close();
-        if let Err(error) = window.hide() {
-            log::error!("Failed to hide Recent Activity window: {error}");
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

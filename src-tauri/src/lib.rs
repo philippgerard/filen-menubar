@@ -62,7 +62,11 @@ async fn handle_tray_action(
         TrayAction::RecentActivity => actions::show_recent_activity(app_handle),
         TrayAction::Settings => actions::open_settings(),
         TrayAction::ShowLogs => actions::show_logs(),
-        TrayAction::About => actions::show_about(app_handle),
+        TrayAction::About => {
+            if let Err(error) = actions::show_about(app_handle) {
+                log::error!("Failed to open About window: {error}");
+            }
+        }
         TrayAction::CheckForUpdates => actions::check_for_updates(app_handle).await,
         TrayAction::Quit => {
             login_manager.cancel();
@@ -427,6 +431,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
+            actions::about_copy,
             activity_view::activity_copy,
             activity_view::recent_activity,
             activity_view::clear_activity,
@@ -439,7 +444,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .on_window_event(|window, event| {
             login::handle_window_event(window, event);
-            activity_view::handle_window_event(window, event);
+            actions::hide_utility_window_on_close(window, event);
         })
         .setup(move |app| {
             let cli_runtime = selected_runtime(app, &config_clone)?;

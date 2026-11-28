@@ -1,12 +1,22 @@
+<img src="src/assets/filen-menubar.png" width="80" height="80" alt="" />
+
 # Filen Menubar
 
-A lightweight, native menubar/system tray application for [Filen.io](https://filen.io) cloud sync on macOS and Linux.
+Sync a folder with [Filen](https://filen.io) from the macOS menu bar or Linux system tray. See what’s pending, pause syncing, or open Recent Activity to see which files changed.
 
-<img width="224" height="315" alt="image" src="https://github.com/user-attachments/assets/297db40d-2ac9-467a-9fe3-c537f2090ac2" />
+**Rust CLI support is opt-in.** Builds from this revision bundle both Classic and the new Rust CLI on Apple silicon macOS and x86_64 Linux. Classic is the default. [Try Rust with a test folder](#enable-rust-for-a-test-pair).
+
+## Screenshots
+
+These macOS previews use synthetic sync activity and filenames.
+
+| Tray menu | Recent Activity |
+| --- | --- |
+| <img src="docs/screenshots/tray.png" width="310" alt="Filen Menubar tray menu showing sync status and controls" /> | <img src="docs/screenshots/recent-activity.png" width="500" alt="Recent Activity showing example file operations" /> |
 
 ## Features
 
-- **Tray-first interface** - Stays out of the Dock/taskbar; the only app window is the optional sign-in flow
+- **Tray-first interface** - Check sync status and pause or resume transfers from the tray
 - **In-app login** - Sign in, complete two-factor authentication, and persist the Filen CLI session without opening a terminal
 - **CLI-owned credentials** - Credentials are sent to the bundled CLI through a pseudo-terminal, never through process arguments, environment variables, or application logs
 - **Real-time sync status** - Shows current sync state with live pending-operation counts
@@ -121,8 +131,10 @@ enable it without a terminal, a compiler, or a separate CLI download.
 
 #### Enable Rust for a test pair
 
-1. Install a Filen Menubar package that includes the Rust backend. While this
-   feature is in a draft PR, use the unsigned build from a successful PR
+1. Install a Filen Menubar package that includes the Rust backend. Look for
+   the Rust CLI source archive alongside the installers on the
+   [release page](https://github.com/philippgerard/filen-menubar/releases).
+   To try it before release, use the unsigned build from a successful PR
    workflow or [build this revision from source](#building-from-source).
 2. Create a disposable local folder outside your Classic sync folder and a
    disposable remote folder below the Filen drive root, for example

@@ -77,6 +77,11 @@ dialog:
   update_check_failed_title: "Update-Prüfung fehlgeschlagen"
   update_check_failed_message: "Es konnte nicht nach Updates gesucht werden. Bitte überprüfen Sie Ihre Internetverbindung und versuchen Sie es erneut."
 
+about:
+  version: "Version %{version}"
+  description: "Cloud-Synchronisierung für Filen unter macOS und Linux."
+  licenses: "Menubar verwendet die MIT-Lizenz. Die mitgelieferten Classic- und Rust-CLIs verwenden die GNU AGPL v3."
+
 # In-app login window
 login:
   window_title: "Anmelden"

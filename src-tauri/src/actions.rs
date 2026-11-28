@@ -142,11 +142,18 @@ pub fn show_recent_activity(app_handle: &tauri::AppHandle) {
     }
 }
 
+fn focus_existing_window(app_handle: &tauri::AppHandle, label: &str) -> tauri::Result<bool> {
+    let Some(window) = app_handle.get_webview_window(label) else {
+        return Ok(false);
+    };
+    window.show()?;
+    window.unminimize()?;
+    window.set_focus()?;
+    Ok(true)
+}
+
 fn open_activity_window(app_handle: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(window) = app_handle.get_webview_window("activity") {
-        window.show()?;
-        window.unminimize()?;
-        window.set_focus()?;
+    if focus_existing_window(app_handle, "activity")? {
         return Ok(());
     }
 
@@ -299,27 +306,49 @@ pub fn show_logs() {
     }
 }
 
-/// Show the About dialog
-pub fn show_about(app_handle: &tauri::AppHandle) {
-    log::info!("About requested");
+#[derive(serde::Serialize)]
+pub struct AboutCopy {
+    locale: String,
+    version: String,
+    description: String,
+    licenses: String,
+}
 
-    let version = env!("CARGO_PKG_VERSION");
-    let about_text = format!(
-        "Version {}\n\n\
-         A lightweight menubar app for Filen cloud sync.\n\n\
-         Author: Philipp Gerard\n\
-         License: MIT\n\
-         Bundled Classic and Rust CLIs: AGPL-3.0\n\n\
-         https://github.com/philippgerard/filen-menubar",
-        version
-    );
+#[tauri::command]
+pub fn about_copy() -> AboutCopy {
+    AboutCopy {
+        locale: rust_i18n::locale().to_string(),
+        version: rust_i18n::t!("about.version", version = env!("CARGO_PKG_VERSION")).to_string(),
+        description: rust_i18n::t!("about.description").to_string(),
+        licenses: rust_i18n::t!("about.licenses").to_string(),
+    }
+}
 
-    app_handle
-        .dialog()
-        .message(about_text)
-        .title("Filen Menubar")
-        .kind(MessageDialogKind::Info)
-        .blocking_show();
+pub fn show_about(app_handle: &tauri::AppHandle) -> tauri::Result<()> {
+    if focus_existing_window(app_handle, "about")? {
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(app_handle, "about", WebviewUrl::App("about.html".into()))
+        .title(rust_i18n::t!("menu.about"))
+        .inner_size(380.0, 400.0)
+        .resizable(false)
+        .center()
+        .build()?
+        .set_focus()
+}
+
+/// Closing a utility window must leave the tray and its sync process running.
+pub fn hide_utility_window_on_close(window: &tauri::Window, event: &tauri::WindowEvent) {
+    if !matches!(window.label(), "activity" | "about") {
+        return;
+    }
+
+    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        api.prevent_close();
+        if let Err(error) = window.hide() {
+            log::error!("Failed to hide {} window: {error}", window.label());
+        }
+    }
 }
 
 /// Handle the "Check for Updates..." action.
@@ -447,6 +476,15 @@ mod tests {
             assert_eq!(LOGIN_WINDOW_HEIGHT, 475.0);
         } else {
             assert_eq!(LOGIN_WINDOW_HEIGHT, 445.0);
+        }
+    }
+
+    #[test]
+    fn about_identifies_the_running_version_and_bundled_licenses() {
+        let copy = about_copy();
+        assert!(copy.version.contains(env!("CARGO_PKG_VERSION")));
+        for term in ["MIT", "Classic", "Rust", "AGPL"] {
+            assert!(copy.licenses.contains(term));
         }
     }
 

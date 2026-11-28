@@ -77,6 +77,11 @@ dialog:
   update_check_failed_title: "Update Check Failed"
   update_check_failed_message: "Could not check for updates. Please check your internet connection and try again."
 
+about:
+  version: "Version %{version}"
+  description: "Cloud sync for Filen on macOS and Linux."
+  licenses: "Menubar uses the MIT license. The bundled Classic and Rust CLIs use the GNU AGPL v3."
+
 # In-app login window
 login:
   window_title: "Log in"

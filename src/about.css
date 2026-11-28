@@ -1,0 +1,38 @@
+:root {
+  color-scheme: light dark;
+  font: 14px/1.45 system-ui, sans-serif;
+  color: CanvasText;
+  background: Canvas;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  text-align: center;
+}
+
+main {
+  padding: 20px 24px;
+}
+
+h1 {
+  font-size: 22px;
+  margin: 4px 0;
+}
+
+p {
+  margin: 3px 0;
+}
+
+#version,
+footer {
+  font-size: 12px;
+  color: color-mix(in srgb, CanvasText 75%, Canvas);
+}
+
+#description,
+footer {
+  margin-top: 16px;
+}
