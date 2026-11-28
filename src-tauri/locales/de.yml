@@ -2,6 +2,8 @@ _version: 1
 
 # Menu items
 menu:
+  prepare_migration: "Migration vorbereiten"
+  migration_prepared_hint: "Deaktivieren Sie rustMigrateClassicPair in den Einstellungen und starten Sie die App neu, um zu synchronisieren."
   reinstall_backend: "Installieren Sie Filen Menubar erneut, um das mitgelieferte Backend wiederherzustellen"
   review_sync: "Paar in der Rust-CLI überprüfen"
   status: "Status: %{status}"
@@ -27,6 +29,10 @@ menu:
 
 # Sync states
 status:
+  migration_paused: "Migration pausiert"
+  preparing_migration: "Migration von Classic wird geprüft"
+  migration_prepared: "Migration vorbereitet · Sync pausiert"
+  migration_held: "Migration prüfen"
   attention_required: "Synchronisierung prüfen"
   starting: "Wird gestartet"
   not_logged_in: "Nicht angemeldet"
@@ -45,7 +51,18 @@ tooltip:
   syncing_file: "Filen - Synchronisiere 1 Datei"
   status: "Filen - %{status}"
 
+migration:
+  existing_baseline: "Prüfen Sie den vorhandenen Rust-Syncstand mit einem geschützten Probelauf."
+  busy: "Pausieren Sie den anderen Sync-Prozess und versuchen Sie es erneut."
+  account: "Prüfen Sie die Classic-Sitzung und das im Rust-Profil gespeicherte Konto."
+  rules: "Prüfen Sie die Ausschlussregeln in den Einstellungen und in .filenignore."
+  pair: "Prüfen Sie die Ordnerpfade und den Synchronisierungsmodus."
+  verification: "Vergleichen Sie den lokalen und den entfernten Ordner und klären Sie Abweichungen."
+  publication: "Prüfen Sie das Rust-Profil und den verfügbaren Speicherplatz."
+  unknown: "Aktivieren Sie die Dateiprotokollierung und starten Sie die Vorbereitung erneut."
+
 config:
+  migration_selection: "rustMigrateClassicPair erfordert backend rust und rustUseMainPair true ohne zusätzliches rustPair."
   missing: "Geben Sie rustPair für ein separates Ordnerpaar oder rustUseMainPair für Ihr Hauptordnerpaar an."
   local: "Verwenden Sie einen absoluten Pfad zu einem vorhandenen lokalen Synchronisierungsordner ohne übergeordnete Pfadkomponenten."
   remote: "Verwenden Sie einen absoluten Filen-Pfad ohne Verweise auf übergeordnete Ordner. Nur das Hauptordnerpaar kann das Stammverzeichnis verwenden."

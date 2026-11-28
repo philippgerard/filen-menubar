@@ -229,6 +229,47 @@ test("a guarded main-pair watch and preview both refuse an uninitialized profile
   }
 })
 
+test("Classic migration refuses unsafe options, different rules and an existing database", preparedHelperOnly, t => {
+  const f = fixture(t)
+  const profile = path.join(f.root, "rust-cli-main")
+  const home = path.join(f.root, "empty-home")
+  fs.mkdirSync(profile)
+  fs.mkdirSync(home)
+  const pairs = path.join(profile, "syncPairs.json")
+  const writePair = ignore => fs.writeFileSync(pairs, JSON.stringify([
+    { local: f.source, remote: "/", syncMode: "twoWay", ignore },
+  ]))
+  const run = args => {
+    const result = spawnSync(fileURLToPath(builtHelper), [
+      "--skip-update", "--no-log-file", "--config-dir", profile, "--json", ...args,
+    ], {
+      cwd: profile, detached: true, encoding: "utf8", timeout: 15000, input: "",
+      env: {
+        HOME: home, XDG_CONFIG_HOME: home, XDG_DATA_HOME: home, TMPDIR: f.tempParent,
+        FILEN_CLI_TESTING_DISABLE_KEYRING: "1", FILEN_CLI_TESTING_DISABLE_AUTODETECTED_AUTH_CONFIG: "1",
+      },
+    })
+    assert.ifError(result.error)
+    assert.ok(result.status > 0)
+    assert.doesNotMatch(result.stdout, /classicMigrationPrepared/)
+    return result.stdout + result.stderr
+  }
+  const migrate = ["sync", "--require-existing-pair", "--migrate-classic-pair", pairs]
+  writePair(["*.tmp"])
+  assert.match(run(migrate), /requires --no-input/)
+  assert.match(run(["--no-input", ...migrate, "--approve-mass-deletions"]), /cannot be used with/)
+  assert.match(run(["--no-input", ...migrate]), /"reason":"rules"/)
+  const db = path.join(profile, "sync-engine.db")
+  assert.equal(fs.existsSync(db), false)
+  writePair(["keep"])
+  fs.writeFileSync(db, "existing sync history")
+  assert.match(run(["--no-input", ...migrate]), /"reason":"existingBaseline"/)
+  assert.equal(fs.readFileSync(db, "utf8"), "existing sync history")
+  assert.deepEqual(fs.readdirSync(f.source).sort(), [".filenignore", "sample.txt"])
+  assert.equal(fs.readFileSync(path.join(f.source, ".filenignore"), "utf8"), "keep")
+  assert.equal(fs.readFileSync(path.join(f.source, "sample.txt"), "utf8"), "original")
+})
+
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   test(`cancelling with ${signal} reaps the helper and removes its copy`, { timeout: 15000 }, async t => {
     const f = fixture(t)

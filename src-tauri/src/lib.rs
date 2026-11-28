@@ -100,7 +100,10 @@ fn apply_state_to_tray(
 fn is_animated_state(state: SyncState) -> bool {
     matches!(
         state,
-        SyncState::Starting | SyncState::Scanning | SyncState::Syncing
+        SyncState::Starting
+            | SyncState::Scanning
+            | SyncState::Syncing
+            | SyncState::PreparingMigration
     )
 }
 
@@ -567,6 +570,15 @@ pub fn run() {
                 let (new_state, login_state) = if !cli_available {
                     log::error!("Selected Filen CLI is missing or has the wrong version");
                     (SyncState::CliNotFound, None)
+                } else if config_for_autostart.rust_migrate_classic_pair {
+                    // The one-shot helper verifies the Classic account and imports
+                    // its login only if the private Rust profile has none.
+                    let state = if config_for_autostart.auto_start {
+                        SyncState::PreparingMigration
+                    } else {
+                        SyncState::MigrationPaused
+                    };
+                    (state, None)
                 } else {
                     match credentials_for_autostart.exists().await {
                         Ok(false) => (SyncState::NotLoggedIn, Some(false)),
@@ -586,9 +598,11 @@ pub fn run() {
                 // Capture auto-start intent before publishing Scanning. If a
                 // user pauses or logs out after seeing that state, stop_sync
                 // invalidates this permit and the later launch is discarded.
-                let startup_sync_permit =
-                    matches!(new_state, SyncState::Scanning | SyncState::Syncing)
-                        .then(|| cli_manager_for_autostart.request_sync_start());
+                let startup_sync_permit = matches!(
+                    new_state,
+                    SyncState::Scanning | SyncState::Syncing | SyncState::PreparingMigration
+                )
+                .then(|| cli_manager_for_autostart.request_sync_start());
 
                 log::info!(
                     "Setting state to: {:?}, login_state: {:?}",
@@ -620,10 +634,10 @@ pub fn run() {
                         .await
                     {
                         log::error!("Failed to auto-start sync: {}", e);
-                        app_state_for_autostart
-                            .set_sync_state(SyncState::Error)
-                            .await;
-                        tray_for_autostart.update_status(&SyncState::Error.status_text());
+                        let state =
+                            e.start_failure_state(config_for_autostart.rust_migrate_classic_pair);
+                        app_state_for_autostart.set_sync_state(state).await;
+                        tray_for_autostart.update_status(&state.status_text());
                     }
                 }
             });

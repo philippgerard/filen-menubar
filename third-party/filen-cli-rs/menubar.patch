@@ -1,17 +1,28 @@
 diff --git a/filen-cli/Cargo.toml b/filen-cli/Cargo.toml
-index e1ac28f..afcfb3b 100644
+index e1ac28f..aed19e9 100644
 --- a/filen-cli/Cargo.toml
 +++ b/filen-cli/Cargo.toml
 @@ -1,6 +1,6 @@
  [package]
  name = "filen-cli"
 -version = "0.3.1"
-+version = "0.3.1-menubar.3"
++version = "0.3.1-menubar.4"
  authors = ["FilenCloudDienste"]
  edition = "2024"
  repository = "https://github.com/FilenCloudDienste/filen-rs"
+@@ -106,6 +106,10 @@ insta = "1.44.3"
+ regex = "1.12.2"
+ manuel = { git = "https://github.com/JupiterPi/manuel", rev = "cf09d23fabdd7ef64567b751210292b2bf7b16da" }
+ 
++[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
++# Atomically publish a prepared baseline without replacing another runner's file.
++rustix = { version = "1.1.6", features = ["fs"] }
++
+ [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+ # glibc's malloc tuning, see src/memory.rs
+ libc = "0.2.188"
 diff --git a/filen-cli/src/auth/mod.rs b/filen-cli/src/auth/mod.rs
-index ac8e256..a5625c6 100644
+index ac8e256..230c45d 100644
 --- a/filen-cli/src/auth/mod.rs
 +++ b/filen-cli/src/auth/mod.rs
 @@ -159,24 +159,8 @@ impl LazyClient {
@@ -111,7 +122,7 @@ index ac8e256..a5625c6 100644
  		.flatten();
  	let working_dir = std::env::current_dir()
  		.inspect_err(|e| {
-@@ -1161,13 +1172,115 @@ async fn authenticate_from_old_cli(
+@@ -1161,13 +1172,154 @@ async fn authenticate_from_old_cli(
  		})
  		.ok();
  	let saved = old_cli::find(working_dir.as_deref(), data_dir.as_deref());
@@ -176,18 +187,7 @@ index ac8e256..a5625c6 100644
 +	dir: &Path,
 +	args: &ClientConfigArgs,
 +) -> Result<()> {
-+	anyhow::ensure!(
-+		!cfg!(feature = "is_docker") && !keyring_disabled_for_testing(),
-+		"System keyring required"
-+	);
-+	let lock = std::fs::OpenOptions::new()
-+		.read(true)
-+		.write(true)
-+		.create(true)
-+		.truncate(false)
-+		.open(config.config_dir.join("import-classic-login.lock"))?;
-+	lock.try_lock()
-+		.context("Another login import is in progress")?;
++	let _lock = lock_classic_import(config)?;
 +	let location = KeyringLocation::of(config);
 +	let store = location.store();
 +	let entry = LongKeyringEntry::new(&store, &location.entry_name);
@@ -198,17 +198,67 @@ index ac8e256..a5625c6 100644
 +	let (client, _) = restored_classic_login(dir, args)
 +		.await
 +		.map_err(|_| anyhow!("Could not restore the saved classic login"))?;
-+	// A one-time migration requires a real authenticated response, including when offline.
++	confirm_migration_login(&client).await?;
++	let config = serialize_auth_config(&client)
++		.map_err(|_| anyhow!("Could not encode the restored login"))?;
++	store_new_login(&entry, &config)
++}
++
++/// Serializes all writers that import a Classic login to this profile.
++fn lock_classic_import(config: &CliConfig) -> Result<std::fs::File> {
++	anyhow::ensure!(
++		!cfg!(feature = "is_docker") && !keyring_disabled_for_testing(),
++		"System keyring required"
++	);
++	let lock = crate::private_file::open_profile_lock(
++		&config.config_dir.join("import-classic-login.lock"),
++	)?;
++	lock.try_lock()
++		.context("Another login import is in progress")?;
++	Ok(lock)
++}
++
++/// Read only the two designated logins. The normal CLI authentication chain can remove a
++/// rejected keyring entry or select a different account; neither is appropriate for adoption.
++pub(crate) async fn migration_client(
++	config: &CliConfig,
++	classic_dir: &Path,
++	args: &ClientConfigArgs,
++) -> Result<Client> {
++	let _lock = lock_classic_import(config)?;
++	let (classic, _) = restored_classic_login(classic_dir, args)
++		.await
++		.map_err(|_| anyhow!("Could not restore the saved Classic login"))?;
++	confirm_migration_login(&classic).await?;
++	let location = KeyringLocation::of(config);
++	let store = location.store();
++	let entry = LongKeyringEntry::new(&store, &location.entry_name);
++	if let Some(saved) = entry.read()? {
++		let rust = deserialize_auth_config(&saved, args)
++			.map_err(|_| anyhow!("Could not read the saved Rust login"))?;
++		anyhow::ensure!(
++			classic.root().uuid() == rust.root().uuid(),
++			"Classic and Rust are signed into different Filen accounts"
++		);
++		confirm_migration_login(&rust).await?;
++		Ok(rust)
++	} else {
++		let value = serialize_auth_config(&classic)
++			.map_err(|_| anyhow!("Could not encode the restored login"))?;
++		store_new_login(&entry, &value)?;
++		Ok(classic)
++	}
++}
++
++async fn confirm_migration_login(client: &Client) -> Result<()> {
 +	tokio::time::timeout(
 +		LOGIN_CHECK_TIMEOUT,
 +		client.find_dir_uuid(client.root().uuid(), LOGIN_CHECK_DIR_NAME),
 +	)
  	.await
-+	.context("Filen did not confirm the classic login in time")?
-+	.map_err(|_| anyhow!("Filen could not confirm the classic login"))?;
-+	let config = serialize_auth_config(&client)
-+		.map_err(|_| anyhow!("Could not encode the restored login"))?;
-+	store_new_login(&entry, &config)
++	.context("Filen did not confirm the saved login in time")?
++	.map_err(|_| anyhow!("Filen could not confirm the saved login"))?;
++	Ok(())
 +}
 +
 +fn store_new_login(entry: &LongKeyringEntry<'_>, value: &str) -> Result<()> {
@@ -232,7 +282,16 @@ index ac8e256..a5625c6 100644
  }
  
  /// [`authenticate_from_old_cli`] with the `saved` logins, and `keychain` looking up a key the old
-@@ -2333,6 +2446,15 @@ mod tests {
+@@ -1359,7 +1511,7 @@ pub(crate) enum LogoutOutcome {
+ }
+ 
+ /// The local cache of the drive's file listings, in the config dir: an SQLite database.
+-const CACHE_FILE_NAME: &str = "filen-sdk-rs-cache";
++pub(crate) const CACHE_FILE_NAME: &str = "filen-sdk-rs-cache";
+ 
+ /// Whether this process may have the local cache open.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -2333,6 +2485,15 @@ mod tests {
  		);
  	}
  
@@ -276,29 +335,499 @@ index 029cfbb..790e5ad 100644
  /// Adds each line of `rules` that the `.filenignore` at `root` does not hold yet to its end,
  /// creating the file if there is none. Lines already there are left as they are, so adding the
  /// same rules again changes nothing, and a rule that is no longer given is not removed.
+diff --git a/filen-cli/src/commands/sync_cmd/migration.rs b/filen-cli/src/commands/sync_cmd/migration.rs
+new file mode 100644
+index 0000000..5b33ac3
+--- /dev/null
++++ b/filen-cli/src/commands/sync_cmd/migration.rs
+@@ -0,0 +1,441 @@
++//! One-shot adoption never calls the ordinary sync command, its legacy state importer, or
++//! any function that writes either sync tree. The destination is published only after the
++//! engine has closed and its verified baseline is wholly contained in a single database.
++use std::{
++	fmt,
++	fs::{self, File},
++	io::{ErrorKind, Read as _},
++	path::Path,
++	sync::Arc,
++};
++
++use anyhow::{Context, Result};
++use filen_sdk_rs::sync_engine::SyncEngine;
++
++use super::{sync_dirs, sync_pairs};
++use crate::{CliConfig, ClientConfigArgs, auth, ui::UI, util::RemotePath};
++
++const DB: &str = "sync-engine.db";
++
++#[derive(Debug)]
++struct Held(&'static str);
++impl fmt::Display for Held {
++	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++		write!(f, "Classic migration held ({})", self.0)
++	}
++}
++
++pub(crate) async fn prepare(
++	ui: &mut UI,
++	profile: &Path,
++	pairs_file: &Path,
++	args: &ClientConfigArgs,
++) -> Result<()> {
++	if let Err(error) = prepare_database(ui, profile, pairs_file, args).await {
++		if ui.json {
++			let reason = error.downcast_ref::<Held>().map_or("pair", |held| held.0);
++			ui.print(
++				&serde_json::json!({"event": "classicMigrationHeld", "reason": reason}).to_string(),
++			);
++		}
++		return Err(error);
++	}
++	if ui.json {
++		ui.print(r#"{"event":"classicMigrationPrepared"}"#);
++	} else {
++		ui.print_success("Classic migration prepared. Sync is paused.");
++	}
++	ui.finish_command_output(false)
++}
++
++async fn prepare_database(
++	ui: &mut UI,
++	profile: &Path,
++	pairs_file: &Path,
++	args: &ClientConfigArgs,
++) -> Result<()> {
++	let profile = profile
++		.canonicalize()
++		.context("The private Rust profile must exist")?;
++	let parsed = sync_pairs::read_sync_pairs_file(pairs_file)?;
++	let [pair] = parsed.as_slice() else {
++		anyhow::bail!("Classic migration requires one pair in the pairs file");
++	};
++	let local = pair
++		.local
++		.canonicalize()
++		.context("The local sync folder must exist")?;
++	anyhow::ensure!(
++		local.is_dir() && !local.starts_with(&profile) && !profile.starts_with(&local),
++		"The private Rust profile must be outside the local sync folder"
++	);
++	#[cfg(unix)]
++	let original = File::open(&local)?;
++	let rules = require_ordered_rules(&local, &pair.ignore).context(Held("rules"))?;
++	let classic = auth::classic_preview_data_dir(&profile).context(Held("account"))?;
++	let config = CliConfig {
++		config_dir: profile.clone(),
++		config_dir_is_default: false,
++		profiles: auth::Profiles::new(&profile, None)?,
++	};
++
++	// Use exactly the SDK's lock path and lock operation. A watcher cannot open the DB in the
++	// gap between the final check and publication. The lock file remains, just as the SDK's does.
++	let _lock = lock_destination(&profile).context(Held("busy"))?;
++	require_empty_destination(&profile).context(Held("existingBaseline"))?;
++	let attempt = tempfile::Builder::new()
++		.prefix(".classic-migration-")
++		.tempdir_in(&profile)
++		.context(Held("publication"))?;
++	let staged = attempt.path().join(DB);
++	let client = Arc::new(
++		auth::migration_client(&config, &classic, args)
++			.await
++			.context(Held("account"))?,
++	);
++	// The normal profile cache could belong to an older session or show a stale listing.
++	client
++		.configure_cache(attempt.path().join("cache.db"), |_| {})
++		.await
++		.context(Held("verification"))?;
++	let definitions = sync_pairs::resolve_sync_pairs(
++		ui,
++		&client,
++		&RemotePath::new(""),
++		&sync_dirs(&config),
++		parsed.clone(),
++		false,
++	)
++	.await
++	.context(Held("pair"))?;
++	let definition = &definitions[0];
++	{
++		let engine = SyncEngine::open(Arc::clone(&client), staged.clone())
++			.await
++			.context(Held("verification"))?;
++		let id = engine
++			.add_pair(local.clone(), definition.remote_root, definition.mode)
++			.await
++			.context(Held("pair"))?;
++		engine
++			.adopt_matching_baseline(id, rules.clone())
++			.await
++			.context(Held("verification"))?;
++		let records = engine.list_pairs().await.context(Held("verification"))?;
++		definition
++			.require_remote_root(&client)
++			.await
++			.context(Held("pair"))?;
++		let saved = engine
++			.classic_migration_rules(id)
++			.await
++			.context(Held("pair"))?
++			.context("Verified migration provenance is missing")?;
++		anyhow::ensure!(rules == saved, "The verified migration rules changed");
++		sync_pairs::require_existing_pair(&records, &definitions, Some(&saved))
++			.context(Held("verification"))?;
++	}
++	anyhow::ensure!(
++		sync_pairs::read_sync_pairs_file(pairs_file)? == parsed
++			&& pair.local.canonicalize()? == local,
++		"The sync folder or pair configuration changed during migration"
++	);
++	#[cfg(unix)]
++	{
++		use std::os::unix::fs::MetadataExt;
++		let before = original.metadata()?;
++		let after = fs::metadata(&local)?;
++		anyhow::ensure!(
++			(before.dev(), before.ino()) == (after.dev(), after.ino()),
++			"The local sync folder was replaced during migration"
++		);
++	}
++	require_ordered_rules(&local, &definition.ignore).context(Held("rules"))?;
++	publish(&staged, &profile).context(Held("publication"))
++}
++
++fn lock_destination(profile: &Path) -> Result<File> {
++	let path = profile.join(format!("{DB}-lock"));
++	let lock = crate::private_file::open_profile_lock(&path)?;
++	lock.try_lock()
++		.context("Another process has the Rust database open")?;
++	Ok(lock)
++}
++
++fn metadata_if_present(path: &Path) -> Result<Option<fs::Metadata>> {
++	match fs::symlink_metadata(path) {
++		Ok(m) => Ok(Some(m)),
++		Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
++		Err(e) => Err(e.into()),
++	}
++}
++
++fn require_empty_destination(profile: &Path) -> Result<()> {
++	// The watcher opens its normal profile cache after adoption. A pre-existing cache with
++	// no corresponding baseline may be an interrupted or manually assembled Rust profile.
++	for name in [DB, auth::CACHE_FILE_NAME] {
++		for suffix in ["", "-wal", "-shm", "-journal"] {
++			anyhow::ensure!(
++				metadata_if_present(&profile.join(format!("{name}{suffix}")))?.is_none(),
++				"Rust sync state already exists. Inspect the existing profile before continuing."
++			);
++		}
++	}
++	Ok(())
++}
++
++fn publish(staged: &Path, profile: &Path) -> Result<()> {
++	for suffix in ["-wal", "-shm", "-journal"] {
++		let sidecar = staged.with_file_name(format!("{DB}{suffix}"));
++		anyhow::ensure!(
++			metadata_if_present(&sidecar)?.is_none(),
++			"Staged SQLite database has an outstanding journal"
++		);
++	}
++	require_empty_destination(profile)?;
++	let file = crate::private_file::open_regular_nofollow(File::options().read(true), staged)?;
++	#[cfg(unix)]
++	{
++		use std::os::unix::fs::{MetadataExt, PermissionsExt};
++		anyhow::ensure!(
++			file.metadata()?.nlink() == 1,
++			"Staged SQLite database has another link"
++		);
++		file.set_permissions(fs::Permissions::from_mode(
++			crate::private_file::PRIVATE_FILE_MODE,
++		))?;
++	}
++	file.sync_all()?;
++	rename_new(staged, &profile.join(DB))?;
++	File::open(profile)?.sync_all()?;
++	Ok(())
++}
++
++/// One atomic no-replace rename. A kernel or filesystem without this operation must refuse:
++/// a link/unlink fallback could leave a second name for a live SQLite database after a crash.
++#[cfg(any(target_os = "macos", target_os = "linux"))]
++fn rename_new(staged: &Path, destination: &Path) -> Result<()> {
++	use rustix::fs::{CWD, RenameFlags, renameat_with};
++	renameat_with(CWD, staged, CWD, destination, RenameFlags::NOREPLACE)
++		.context("The staged baseline could not be published atomically")
++}
++
++#[cfg(not(any(target_os = "macos", target_os = "linux")))]
++fn rename_new(_: &Path, _: &Path) -> Result<()> {
++	anyhow::bail!("Atomic baseline migration is supported only on macOS and Linux")
++}
++
++/// Reordering a negated rule or accepting an extra wildcard could hide a different tree.
++pub(super) fn require_ordered_rules(local: &Path, rules: &[String]) -> Result<Vec<String>> {
++	let path = local.join(".filenignore");
++	let text = match metadata_if_present(&path)? {
++		Some(m) if m.is_file() => {
++			// The SDK recognizes only the literal basename, even when the filesystem would
++			// open ".FilenIgnore" using this spelling. A lookup alone is insufficient.
++			let mut exact = false;
++			for entry in fs::read_dir(local)? {
++				if entry?.file_name() == ".filenignore" {
++					exact = true;
++					break;
++				}
++			}
++			anyhow::ensure!(exact, "Expected a file named exactly .filenignore");
++			const MAX_RULE_BYTES: u64 = 1024 * 1024; // the SDK's rule-file limit
++			let mut text = String::new();
++			crate::private_file::open_regular_nofollow(File::options().read(true), &path)?
++				.take(MAX_RULE_BYTES + 1)
++				.read_to_string(&mut text)?;
++			anyhow::ensure!(
++				text.len() as u64 <= MAX_RULE_BYTES,
++				"The root .filenignore exceeds the SDK limit"
++			);
++			text
++		}
++		Some(_) => anyhow::bail!("Expected a regular .filenignore"),
++		None => String::new(),
++	};
++	fn patterns(text: &str) -> impl Iterator<Item = &str> {
++		text.lines()
++			.filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
++	}
++	anyhow::ensure!(
++		patterns(&text).eq(rules.iter().flat_map(|rule| patterns(rule))),
++		"The ordered rules in .filenignore must match the Classic pair's rules"
++	);
++	Ok(patterns(&text).map(str::to_owned).collect())
++}
++
++#[cfg(test)]
++mod tests {
++	use super::*;
++
++	#[cfg(any(target_os = "macos", target_os = "linux"))]
++	#[test]
++	fn lock_and_ignore_opens_reject_links_and_special_files() {
++		use std::os::unix::fs::{PermissionsExt, symlink};
++		let profile = tempfile::tempdir().unwrap();
++		let outside = tempfile::tempdir().unwrap();
++		let absent = outside.path().join("must-remain-absent");
++		for name in ["import-classic-login.lock", "sync-engine.db-lock"] {
++			let path = profile.path().join(name);
++			symlink(&absent, &path).unwrap();
++			assert!(crate::private_file::open_profile_lock(&path).is_err());
++			assert!(!absent.exists());
++			fs::remove_file(&path).unwrap();
++			let lock = crate::private_file::open_profile_lock(&path).unwrap();
++			assert_eq!(lock.metadata().unwrap().permissions().mode() & 0o777, 0o600);
++			drop(lock);
++			fs::remove_file(&path).unwrap();
++		}
++		let ignore = profile.path().join(".filenignore");
++		fs::write(&absent, "do-not-use/").unwrap();
++		symlink(&absent, &ignore).unwrap();
++		assert!(
++			crate::private_file::open_regular_nofollow(File::options().read(true), &ignore)
++				.is_err()
++		);
++		assert!(require_ordered_rules(profile.path(), &["do-not-use/".into()]).is_err());
++		fs::remove_file(&ignore).unwrap();
++		assert!(
++			std::process::Command::new("mkfifo")
++				.arg(&ignore)
++				.status()
++				.unwrap()
++				.success()
++		);
++		assert!(crate::private_file::open_profile_lock(&ignore).is_err());
++		assert!(
++			crate::private_file::open_regular_nofollow(File::options().read(true), &ignore)
++				.is_err()
++		);
++	}
++
++	#[cfg(any(target_os = "macos", target_os = "linux"))]
++	#[test]
++	fn only_an_empty_inactive_destination_can_be_published() {
++		use std::os::unix::fs::PermissionsExt;
++		let dest = tempfile::tempdir().unwrap();
++		let _lock = lock_destination(dest.path()).unwrap();
++		assert!(lock_destination(dest.path()).is_err());
++		let stage = tempfile::tempdir_in(dest.path()).unwrap();
++		let staged = stage.path().join(DB);
++		fs::write(&staged, "verified").unwrap();
++		fs::set_permissions(&staged, fs::Permissions::from_mode(0o644)).unwrap();
++		for dir in [dest.path(), stage.path()] {
++			for suffix in ["-wal", "-shm", "-journal"] {
++				let sidecar = dir.join(format!("{DB}{suffix}"));
++				fs::write(&sidecar, "uncommitted").unwrap();
++				assert!(publish(&staged, dest.path()).is_err());
++				assert!(!dest.path().join(DB).exists());
++				fs::remove_file(sidecar).unwrap();
++			}
++		}
++		let cache = dest.path().join(auth::CACHE_FILE_NAME);
++		fs::write(&cache, "an old listing").unwrap();
++		assert!(publish(&staged, dest.path()).is_err());
++		assert_eq!(fs::read(&cache).unwrap(), b"an old listing");
++		fs::remove_file(&cache).unwrap();
++		publish(&staged, dest.path()).unwrap();
++		assert!(!staged.exists());
++		let published = dest.path().join(DB);
++		assert_eq!(
++			fs::metadata(&published).unwrap().permissions().mode() & 0o777,
++			0o600
++		);
++		// A refused attempt must leave an existing database's mode and contents alone.
++		fs::set_permissions(&published, fs::Permissions::from_mode(0o640)).unwrap();
++		assert_eq!(fs::read(dest.path().join(DB)).unwrap(), b"verified");
++		let another = tempfile::tempdir_in(dest.path()).unwrap();
++		let second = another.path().join(DB);
++		fs::write(&second, "different").unwrap();
++		assert!(publish(&second, dest.path()).is_err());
++		// Also test the syscall itself: a destination could appear after preflight.
++		assert!(rename_new(&second, &dest.path().join(DB)).is_err());
++		assert_eq!(
++			fs::metadata(&published).unwrap().permissions().mode() & 0o777,
++			0o640
++		);
++		assert_eq!(fs::read(second).unwrap(), b"different");
++		assert_eq!(fs::read(dest.path().join(DB)).unwrap(), b"verified");
++	}
++
++	#[test]
++	fn migration_never_creates_or_reorders_ignore_rules() {
++		let local = tempfile::tempdir().unwrap();
++		let path = local.path().join(".filenignore");
++		let rules = ["*".to_string(), "!keep".to_string()];
++		require_ordered_rules(local.path(), &[]).unwrap();
++		assert!(require_ordered_rules(local.path(), &rules).is_err());
++		assert!(!path.exists());
++		for text in ["!keep\n*\n", "*\n!keep\nextra\n"] {
++			fs::write(&path, text).unwrap();
++			assert!(require_ordered_rules(local.path(), &rules).is_err());
++			assert_eq!(fs::read_to_string(&path).unwrap(), text);
++		}
++		fs::write(&path, "# ignore everything except keep\r\n*\r\n!keep\r\n").unwrap();
++		require_ordered_rules(local.path(), &rules).unwrap();
++		fs::rename(&path, local.path().join(".FilenIgnore")).unwrap();
++		assert!(require_ordered_rules(local.path(), &rules).is_err());
++	}
++
++	#[tokio::test]
++	async fn a_rule_hold_reports_a_reason_before_creating_any_migration_state() {
++		let fixture = tempfile::tempdir().unwrap();
++		let profile = fixture.path().join("private");
++		let local = fixture.path().join("local");
++		fs::create_dir(&profile).unwrap();
++		fs::create_dir(&local).unwrap();
++		fs::write(local.join("document"), "keep").unwrap();
++		let pairs = fixture.path().join("pairs.json");
++		fs::write(
++			&pairs,
++			serde_json::json!([{
++				"local": local,
++				"remote": "/synthetic",
++				"mode": "twoWay",
++				"ignore": ["excluded/"]
++			}])
++			.to_string(),
++		)
++		.unwrap();
++		let out = crate::ui::test_support::Printed::default();
++		let mut ui = out.ui();
++		ui.set_quiet_and_json(false, true);
++		assert!(
++			prepare(&mut ui, &profile, &pairs, &ClientConfigArgs::default())
++				.await
++				.is_err()
++		);
++		assert_eq!(
++			serde_json::from_str::<serde_json::Value>(&out.lines()).unwrap(),
++			serde_json::json!({"event":"classicMigrationHeld","reason":"rules"})
++		);
++		assert_eq!(fs::read_dir(&profile).unwrap().count(), 0);
++		assert_eq!(fs::read_dir(&local).unwrap().count(), 1);
++		assert_eq!(fs::read(local.join("document")).unwrap(), b"keep");
++	}
++
++	#[test]
++	fn migration_command_requires_guard_and_rejects_sync_options() {
++		use crate::parse_repl_line;
++		assert!(parse_repl_line("sync pair.json --migrate-classic-pair").is_err());
++		let command = "sync pair.json --require-existing-pair --migrate-classic-pair";
++		assert!(parse_repl_line(command).is_ok());
++		for flag in [
++			"--dry-run",
++			"--once",
++			"--continuous",
++			"--keep-local a",
++			"--keep-remote a",
++			"--keep-both a",
++			"--approve-mass-deletions",
++			"--debounce-ms 1",
++			"--safety-net-secs 2",
++		] {
++			assert!(
++				parse_repl_line(&format!("{command} {flag}")).is_err(),
++				"{flag}"
++			);
++		}
++	}
++}
 diff --git a/filen-cli/src/commands/sync_cmd/mod.rs b/filen-cli/src/commands/sync_cmd/mod.rs
-index 76f81ee..34e9af4 100644
+index 76f81ee..fbd76d7 100644
 --- a/filen-cli/src/commands/sync_cmd/mod.rs
 +++ b/filen-cli/src/commands/sync_cmd/mod.rs
-@@ -303,6 +303,9 @@ pub(crate) enum SyncCommands {
+@@ -260,6 +260,7 @@ mod failures;
+ mod ignore_file;
+ mod json_events;
+ mod manage;
++pub(crate) mod migration;
+ mod once;
+ mod outcome;
+ mod pair_address;
+@@ -303,6 +304,12 @@ pub(crate) enum SyncCommands {
  		/// The sync pairs are registered as without it.
  		#[arg(long, conflicts_with_all = ["once", "continuous", "approve_mass_deletions", "keep_local", "keep_remote", "keep_both", "debounce_ms", "safety_net_secs"])]
  		dry_run: bool,
 +		/// Require one previously completed pair matching the local root, remote UUID and mode.
 +		#[arg(long)]
 +		require_existing_pair: bool,
++		/// Prepare a fresh baseline from matching Classic trees, then exit without starting sync.
++		#[arg(long, requires = "require_existing_pair", conflicts_with_all = ["once", "continuous", "dry_run", "approve_mass_deletions", "keep_local", "keep_remote", "keep_both", "debounce_ms", "safety_net_secs"])]
++		migrate_classic_pair: bool,
  		/// How long, in milliseconds, a burst of changes must go quiet before a pass syncs it (1 to 60000; 800 by default).
  		/// Applies to a continuous sync only.
  		#[arg(long, value_name = "MS", value_parser = watch_timings::parse_debounce_ms, conflicts_with = "once")]
-@@ -438,6 +441,7 @@ impl SyncCommands {
+@@ -438,6 +445,8 @@ impl SyncCommands {
  				// the default, which `--once` turns off
  				continuous: _,
  				dry_run,
 +				require_existing_pair,
++				migrate_classic_pair,
  				debounce_ms,
  				safety_net_secs,
  				approve_mass_deletions,
-@@ -455,7 +459,17 @@ impl SyncCommands {
+@@ -445,6 +454,10 @@ impl SyncCommands {
+ 				keep_remote,
+ 				keep_both,
+ 			} => {
++				anyhow::ensure!(
++					!migrate_classic_pair,
++					"Run Classic migration as a standalone command with --no-input and an explicit --config-dir"
++				);
+ 				let settle = Settle {
+ 					approve_mass_deletions,
+ 					conflict_resolutions: ConflictResolutions::new(
+@@ -455,7 +468,17 @@ impl SyncCommands {
  				};
  				let pairs = given_pairs(pairs, pair_options);
  				let passes = passes_of(dry_run, once, debounce_ms, safety_net_secs)?;
@@ -317,7 +846,7 @@ index 76f81ee..34e9af4 100644
  			}
  			Self::ListSyncPairs => manage::list_sync_pairs(config, ui, client).await?,
  			Self::RemoveSyncPair { pair } => {
-@@ -540,6 +554,7 @@ struct Settle {
+@@ -540,6 +563,7 @@ struct Settle {
  	conflict_resolutions: ConflictResolutions,
  }
  
@@ -325,7 +854,7 @@ index 76f81ee..34e9af4 100644
  async fn sync(
  	config: &CliConfig,
  	ui: &mut UI,
-@@ -548,9 +563,17 @@ async fn sync(
+@@ -548,9 +572,17 @@ async fn sync(
  	pair_definitions: &[String],
  	passes: Passes,
  	settle: &Settle,
@@ -343,7 +872,7 @@ index 76f81ee..34e9af4 100644
  	let parsed = sync_pairs::parse_sync_pairs(&sync_dirs, pair_definitions)?;
  	for warning in sync_pairs::local_trash_warnings(&parsed) {
  		ui.print_warning(&warning);
-@@ -564,23 +587,30 @@ async fn sync(
+@@ -564,23 +596,43 @@ async fn sync(
  		working_path,
  		&sync_dirs,
  		parsed,
@@ -368,7 +897,20 @@ index 76f81ee..34e9af4 100644
 -		&pair_ids,
 -	)?;
 +			.context("Failed to list sync pairs")?;
-+		sync_pairs::require_existing_pair(&pairs, &pair_definitions)?;
++		let [pair] = pairs.as_slice() else {
++			anyhow::bail!("Exactly one previously completed sync pair is required");
++		};
++		let pending_rules = engine
++			.classic_migration_rules(pair.id)
++			.await
++			.context("Could not verify the migrated local folder")?;
++		sync_pairs::require_existing_pair(&pairs, &pair_definitions, pending_rules.as_deref())?;
++		if passes != Passes::DryRun && pending_rules.is_some() {
++			engine
++				.accept_classic_migration_rules(pair.id)
++				.await
++				.context("Could not mark the verified migration active")?;
++		}
 +		pairs
 +	} else {
 +		let ids = sync_pairs::register_sync_pairs(ui, &engine, client, &pair_definitions)
@@ -386,17 +928,40 @@ index 76f81ee..34e9af4 100644
  	let labels = sync_pairs::pair_labels(client, &pairs).await;
  	// the watch timings, or none for a single pass
 diff --git a/filen-cli/src/commands/sync_cmd/sync_pairs.rs b/filen-cli/src/commands/sync_cmd/sync_pairs.rs
-index 6f847ae..4abeaa9 100644
+index 6f847ae..cc916ca 100644
 --- a/filen-cli/src/commands/sync_cmd/sync_pairs.rs
 +++ b/filen-cli/src/commands/sync_cmd/sync_pairs.rs
-@@ -44,6 +44,24 @@ pub(crate) struct PairDefinition {
+@@ -35,26 +35,66 @@ use crate::{
+ /// ignore rules to add to its root's `.filenignore` and where the TypeScript CLI kept its state.
+ pub(crate) struct PairDefinition {
+ 	local: PathBuf,
+-	mode: SyncMode,
++	pub(super) mode: SyncMode,
+ 	remote_path: RemotePath,
+-	remote_root: Uuid,
+-	ignore: Vec<String>,
++	pub(super) remote_root: Uuid,
++	pub(super) ignore: Vec<String>,
+ 	/// The filen-sync state directory the TypeScript CLI kept for the pair (see
+ 	/// [`legacy_state_dir`]), which may not exist.
  	legacy_state_dir: PathBuf,
  }
  
++impl PairDefinition {
++	pub(super) async fn require_remote_root(&self, client: &Client) -> Result<()> {
++		anyhow::ensure!(
++			find_remote_root(client, &self.remote_path).await? == Some(self.remote_root),
++			"The configured remote folder changed during migration"
++		);
++		Ok(())
++	}
++}
++
 +/// A graduated pair can never be registered again against a different account, root, or mode.
 +pub(super) fn require_existing_pair(
 +	records: &[PairRecord],
 +	definitions: &[PairDefinition],
++	pending_rules: Option<&[String]>,
 +) -> Result<()> {
 +	let ([record], [definition]) = (records, definitions) else {
 +		anyhow::bail!("Exactly one completed sync pair and one pair definition are required");
@@ -408,13 +973,46 @@ index 6f847ae..4abeaa9 100644
 +			&& definition.local.canonicalize()? == Path::new(&record.local_root),
 +		"Sync root, account, mode, or completed baseline does not match the existing pair"
 +	);
-+	ignore_file::require_rules(&definition.local, &definition.ignore)
++	match pending_rules {
++		Some(expected) => {
++			let current =
++				super::migration::require_ordered_rules(&definition.local, &definition.ignore)?;
++			anyhow::ensure!(
++				current == expected,
++				"The migration's configured rules changed before activation"
++			);
++			Ok(())
++		}
++		None => ignore_file::require_rules(&definition.local, &definition.ignore),
++	}
 +}
 +
  /// A sync pair as its definition gives it.
  #[derive(Debug, Clone, PartialEq)]
  pub(crate) struct ParsedPair {
-@@ -1165,6 +1183,43 @@ mod tests {
+-	local: PathBuf,
++	pub(super) local: PathBuf,
+ 	mode: SyncMode,
+ 	/// The remote path, which may be relative.
+ 	remote: String,
+ 	/// The name a sync pairs file gives the pair by, which `sync <alias>` selects it with.
+ 	alias: Option<String>,
+ 	/// The ignore rules to add to the `.filenignore` at the local root.
+-	ignore: Vec<String>,
++	pub(super) ignore: Vec<String>,
+ 	/// Whether a sync pairs file asks for the local trash to be turned off, which the CLI cannot do
+ 	/// and warns about (see [`local_trash_warnings`]).
+ 	disable_local_trash: bool,
+@@ -842,7 +882,7 @@ fn no_sync_pairs_message(candidates: &[PathBuf]) -> String {
+ /// Reads a sync pairs file and returns the list of sync pairs it defines, with local paths resolved
+ /// relative to the file's directory. The file is YAML, which JSON also is, of one of the shapes
+ /// [`sync_pair_entries`] reads.
+-fn read_sync_pairs_file(path: &Path) -> Result<Vec<ParsedPair>> {
++pub(super) fn read_sync_pairs_file(path: &Path) -> Result<Vec<ParsedPair>> {
+ 	let content = std::fs::read_to_string(path).map_err(|e| {
+ 		UI::failure(&format!(
+ 			"Failed to read sync pairs file {}: {e}",
+@@ -1165,6 +1205,51 @@ mod tests {
  		}
  	}
  
@@ -440,26 +1038,34 @@ index 6f847ae..4abeaa9 100644
 +			.into();
 +		records[0].remote_root = remote;
 +		let rules = local.path().join(".filenignore");
-+		assert!(super::require_existing_pair(&records, &definitions).is_err());
++		assert!(super::require_existing_pair(&records, &definitions, None).is_err());
 +		assert!(!rules.exists());
 +		std::fs::write(&rules, "other/\n").unwrap();
-+		assert!(super::require_existing_pair(&records, &definitions).is_err());
++		assert!(super::require_existing_pair(&records, &definitions, None).is_err());
 +		assert_eq!(std::fs::read_to_string(&rules).unwrap(), "other/\n");
 +		std::fs::write(&rules, "hidden/\n").unwrap();
-+		super::require_existing_pair(&records, &definitions).unwrap();
++		super::require_existing_pair(&records, &definitions, None).unwrap();
++		let expected = definitions[0].ignore.clone();
++		std::fs::write(&rules, "hidden/\n!export\n").unwrap();
++		assert!(super::require_existing_pair(&records, &definitions, Some(&expected)).is_err());
++		// Manually graduated pairs retain their original rule-file behavior.
++		super::require_existing_pair(&records, &definitions, None).unwrap();
++		std::fs::write(&rules, "hidden/\n").unwrap();
++		assert!(super::require_existing_pair(&records, &definitions, Some(&[])).is_err());
++		super::require_existing_pair(&records, &definitions, Some(&expected)).unwrap();
 +		records[0].first_pass_completed = false;
-+		assert!(super::require_existing_pair(&records, &definitions).is_err());
++		assert!(super::require_existing_pair(&records, &definitions, None).is_err());
 +		records[0].first_pass_completed = true;
 +		records[0].remote_root = Default::default();
-+		assert!(super::require_existing_pair(&records, &definitions).is_err());
-+		assert!(super::require_existing_pair(&[], &definitions).is_err());
++		assert!(super::require_existing_pair(&records, &definitions, None).is_err());
++		assert!(super::require_existing_pair(&[], &definitions, None).is_err());
 +	}
 +
  	/// The database keeps every pair any run registered; a run watches only the pairs it was given.
  	#[test]
  	fn a_run_takes_only_the_pairs_it_registered() {
 diff --git a/filen-cli/src/lib.rs b/filen-cli/src/lib.rs
-index d3e7d88..0b2bf07 100644
+index d3e7d88..a7a90ac 100644
 --- a/filen-cli/src/lib.rs
 +++ b/filen-cli/src/lib.rs
 @@ -157,6 +157,14 @@ pub(crate) struct CliArgs {
@@ -477,10 +1083,44 @@ index d3e7d88..0b2bf07 100644
  	/// Limit concurrent API connections
  	#[arg(long, global = true)]
  	concurrency: Option<usize>,
-@@ -519,6 +527,51 @@ async fn inner_main(
+@@ -519,6 +527,85 @@ async fn inner_main(
  	let cli_args = parse_args(std::env::args_os())
  		.unwrap_or_else(|e| e.exit())
  		.args;
++	if let Some(Commands::Sync(commands::sync_cmd::SyncCommands::Sync {
++		migrate_classic_pair: true,
++		pairs,
++		pair_options,
++		..
++	})) = &cli_args.command
++	{
++		ui.set_quiet_and_json(cli_args.quiet, cli_args.json);
++		ui.disable_prompts();
++		anyhow::ensure!(
++			cli_args.no_input
++				&& cli_args.profile.is_none()
++				&& cli_args.working_path.is_none()
++				&& !cli_args.import_classic_login
++				&& !cli_args.use_classic_login,
++			"Classic migration requires --no-input, a separate --config-dir and one explicit pairs file"
++		);
++		let dir = cli_args
++			.config_dir
++			.as_deref()
++			.context("Classic migration requires a separate --config-dir")?;
++		let paths: Vec<_> = pairs.iter().chain(pair_options).collect();
++		let [path] = paths.as_slice() else {
++			anyhow::bail!("Classic migration requires exactly one explicit pairs file");
++		};
++		commands::sync_cmd::migration::prepare(
++			ui,
++			dir,
++			Path::new(path),
++			&ClientConfigArgs::from(&cli_args),
++		)
++		.await?;
++		return Ok(Finished::Success);
++	}
 +	if cli_args.import_classic_login {
 +		if !cli_args.no_input || !cli_args.yes || cli_args.command.is_some() {
 +			return Err(ui::UI::usage_failure(
@@ -529,7 +1169,7 @@ index d3e7d88..0b2bf07 100644
  	interrupt::install().context("Failed to set up Ctrl-C")?;
  
  	// A clone, as `CommandOptions::of` borrows the whole of `cli_args` below.
-@@ -692,14 +745,18 @@ async fn inner_main(
+@@ -692,14 +779,18 @@ async fn inner_main(
  
  	let client_config_args = ClientConfigArgs::from(&cli_args);
  
@@ -556,6 +1196,44 @@ index d3e7d88..0b2bf07 100644
  
  	// The commands' locks are released from tasks that the runtime cancels once the CLI returns
  	// from here or exits, so it waits for those releases, however the commands ended.
+diff --git a/filen-cli/src/private_file.rs b/filen-cli/src/private_file.rs
+index ef370d8..feda2e6 100644
+--- a/filen-cli/src/private_file.rs
++++ b/filen-cli/src/private_file.rs
+@@ -28,6 +28,33 @@ pub(crate) fn private_file_options() -> OpenOptions {
+ 	options
+ }
+ 
++/// Open the final path component without following a link on the bundled platforms. Validate
++/// the opened descriptor rather than racing a separate type check. Nonblocking open also lets
++/// the regular-file check reject a FIFO even when there is no reader or writer at its other end.
++pub(crate) fn open_regular_nofollow(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
++	#[cfg(any(target_os = "macos", target_os = "linux"))]
++	{
++		use rustix::fs::OFlags;
++		options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as _);
++	}
++	let file = options.open(path)?;
++	if !file.metadata()?.is_file() {
++		return Err(io::Error::new(
++			io::ErrorKind::InvalidInput,
++			"a regular file is required",
++		));
++	}
++	Ok(file)
++}
++
++/// Both migration lock files use the same safe open. Never truncate or chmod existing state.
++pub(crate) fn open_profile_lock(path: &Path) -> io::Result<File> {
++	open_regular_nofollow(
++		private_file_options().read(true).write(true).create(true),
++		path,
++	)
++}
++
+ /// Opens `path` with `options`, then sets [`PRIVATE_FILE_MODE`] on it on unix, before anything is
+ /// written to it: the mode in `options` applies only to a file the open creates, and a file that
+ /// already exists may have been created with the default mode, by an older CLI or by hand.
 diff --git a/filen-mobile-native-cache/Cargo.toml b/filen-mobile-native-cache/Cargo.toml
 index ca3a15c..afec2fd 100644
 --- a/filen-mobile-native-cache/Cargo.toml
@@ -578,7 +1256,7 @@ index ca3a15c..afec2fd 100644
  	"fallible_uint",
  	"functions",
 diff --git a/filen-sdk-rs/Cargo.toml b/filen-sdk-rs/Cargo.toml
-index 09c887d..0d50e56 100644
+index 09c887d..5cb609e 100644
 --- a/filen-sdk-rs/Cargo.toml
 +++ b/filen-sdk-rs/Cargo.toml
 @@ -251,7 +251,7 @@ rkyv = { version = "0.8.16", features = ["uuid-1"] }
@@ -590,6 +1268,1511 @@ index 09c887d..0d50e56 100644
  	"bundled",
  	"functions",
  	"uuid",
+@@ -460,6 +460,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
+ # group (`rclone-managed`). 0.31 is the version `ctrlc` already locks, so it adds no package.
+ nix = { version = "0.31.3", default-features = false, features = [
+ 	"fs",
++	"dir",
+ 	"process",
+ 	"resource",
+ 	"term",
+diff --git a/filen-sdk-rs/src/sync_engine/apply/mod.rs b/filen-sdk-rs/src/sync_engine/apply/mod.rs
+index f61078b..4bde151 100644
+--- a/filen-sdk-rs/src/sync_engine/apply/mod.rs
++++ b/filen-sdk-rs/src/sync_engine/apply/mod.rs
+@@ -4241,36 +4241,9 @@ fn adopt_outcome(
+ 	absence_trusted: bool,
+ ) -> AdoptOutcome {
+ 	match (local, remote) {
+-		(Some(local), Some(remote)) => AdoptOutcome::Record(Box::new(BaselineEntry {
+-			rel_path: rel_path.to_string(),
+-			kind: remote.kind,
+-			remote_uuid: Some(remote.remote_uuid),
+-			content_hash: match remote.kind {
+-				NodeKind::Dir => None,
+-				NodeKind::File => remote.content_hash,
+-			},
+-			size: match remote.kind {
+-				NodeKind::Dir => None,
+-				NodeKind::File => Some(remote.size),
+-			},
+-			local_mtime: Some(local.mtime_millis),
+-			remote_modified: match remote.kind {
+-				NodeKind::Dir => None,
+-				NodeKind::File => Some(remote.modified_millis),
+-			},
+-			state: BaselineState::Synced,
+-			local_kind: None,
+-			remote_kind: None,
+-			remote_hash: None,
+-			remote_size: None,
+-			remote_stable_uuid: remote.stable_uuid,
+-			// Adopting is the observation that both sides already hold this content, which is
+-			// exactly what the agreed marker records.
+-			agreed_hash: match remote.kind {
+-				NodeKind::Dir => None,
+-				NodeKind::File => remote.content_hash,
+-			},
+-		})),
++		(Some(local), Some(remote)) => {
++			AdoptOutcome::Record(Box::new(converged_row(rel_path, local, remote)))
++		}
+ 		// A convergent delete drops the row — but only when the pass can trust that both sides are
+ 		// really gone. Under an incomplete scan or an un-converged/empty remote view the row is the
+ 		// only record that the item was ever synced; dropping it makes the next healthy pass read
+@@ -4282,6 +4255,44 @@ fn adopt_outcome(
+ 	}
+ }
+ 
++/// Build the row for the local and remote observations whose contents the caller verified.
++pub(super) fn converged_row(
++	rel_path: &str,
++	local: &LocalNode,
++	remote: &RemoteNode,
++) -> BaselineEntry {
++	BaselineEntry {
++		rel_path: rel_path.to_string(),
++		kind: remote.kind,
++		remote_uuid: Some(remote.remote_uuid),
++		content_hash: match remote.kind {
++			NodeKind::Dir => None,
++			NodeKind::File => remote.content_hash,
++		},
++		size: match remote.kind {
++			NodeKind::Dir => None,
++			NodeKind::File => Some(remote.size),
++		},
++		local_mtime: Some(local.mtime_millis),
++		remote_modified: match remote.kind {
++			NodeKind::Dir => None,
++			NodeKind::File => Some(remote.modified_millis),
++		},
++		state: BaselineState::Synced,
++		local_kind: None,
++		remote_kind: None,
++		remote_hash: None,
++		remote_size: None,
++		remote_stable_uuid: remote.stable_uuid,
++		// Adopting is the observation that both sides already hold this content, which is
++		// exactly what the agreed marker records.
++		agreed_hash: match remote.kind {
++			NodeKind::Dir => None,
++			NodeKind::File => remote.content_hash,
++		},
++	}
++}
++
+ /// The version this upload buried, when it buried one: the pusher's side of a concurrent edit.
+ ///
+ /// A same-name upload is versioned rather than refused, so an edit another client made between
+diff --git a/filen-sdk-rs/src/sync_engine/baseline/mod.rs b/filen-sdk-rs/src/sync_engine/baseline/mod.rs
+index 7b33441..d760309 100644
+--- a/filen-sdk-rs/src/sync_engine/baseline/mod.rs
++++ b/filen-sdk-rs/src/sync_engine/baseline/mod.rs
+@@ -288,6 +288,14 @@ const ADDITIVE_SCHEMA: &str = "
+ CREATE INDEX IF NOT EXISTS baseline_state ON baseline (pair_id, state, rel_path);
+ CREATE INDEX IF NOT EXISTS baseline_remote_uuid ON baseline (pair_id, remote_uuid);
+ CREATE INDEX IF NOT EXISTS baseline_remote_stable_uuid ON baseline (pair_id, remote_stable_uuid);
++CREATE TABLE IF NOT EXISTS classic_migration (
++	pair_id INTEGER PRIMARY KEY REFERENCES sync_pairs (id) ON DELETE CASCADE,
++	root_identity TEXT NOT NULL,
++	pending_rules TEXT
++);
++CREATE TABLE IF NOT EXISTS classic_pending_rehash (
++	pair_id INTEGER PRIMARY KEY REFERENCES classic_migration (pair_id) ON DELETE CASCADE
++);
+ CREATE TABLE IF NOT EXISTS unfinished_restores (
+ 	pair_id INTEGER PRIMARY KEY REFERENCES sync_pairs (id) ON DELETE CASCADE
+ );
+@@ -1734,6 +1742,122 @@ impl BaselineStore {
+ 		Ok(())
+ 	}
+ 
++	/// Check inside the write transaction too. A failed or repeated migration must never
++	/// overwrite an established baseline or pick up state left by an interrupted normal pass.
++	pub(crate) fn fresh_for_adoption(&self, pair: PairId) -> rusqlite::Result<bool> {
++		self.conn.query_row(
++			"SELECT EXISTS (
++			SELECT 1 FROM sync_pairs WHERE id = ?1 AND paused = 0 AND first_pass_completed = 0
++			AND NOT EXISTS (SELECT 1 FROM baseline WHERE pair_id = ?1)
++			AND NOT EXISTS (SELECT 1 FROM pending_writes WHERE pair_id = ?1)
++			AND NOT EXISTS (SELECT 1 FROM path_failures WHERE pair_id = ?1)
++			AND NOT EXISTS (SELECT 1 FROM ignored_roots WHERE pair_id = ?1)
++			AND NOT EXISTS (SELECT 1 FROM classic_migration WHERE pair_id = ?1)
++			AND NOT EXISTS (SELECT 1 FROM unfinished_restores WHERE pair_id = ?1)
++			AND NOT EXISTS (SELECT 1 FROM legacy_synced WHERE pair_id = ?1)
++			AND NOT EXISTS (SELECT 1 FROM upload_journal WHERE pair_id = ?1)
++		)",
++			[pair],
++			|row| row.get(0),
++		)
++	}
++
++	pub(crate) fn migration_proof(
++		&self,
++		pair: PairId,
++	) -> rusqlite::Result<Option<(String, Option<String>)>> {
++		self.conn
++			.query_row(
++				"SELECT root_identity, pending_rules FROM classic_migration WHERE pair_id = ?1",
++				[pair],
++				|row| Ok((row.get(0)?, row.get(1)?)),
++			)
++			.optional()
++	}
++
++	pub(crate) fn accept_migration_rules(&self, pair: PairId) -> rusqlite::Result<()> {
++		self.conn.execute(
++			"UPDATE classic_migration SET pending_rules = NULL WHERE pair_id = ?1",
++			[pair],
++		)?;
++		Ok(())
++	}
++
++	pub(crate) fn adopt_verified(
++		&self,
++		record: &PairRecord,
++		root_identity: &str,
++		rules: &str,
++		user_ignore: &str,
++		entries: &[BaselineEntry],
++		ignored_roots: &BTreeSet<String>,
++	) -> rusqlite::Result<bool> {
++		let pair = record.id;
++		let tx = self.conn.unchecked_transaction()?;
++		if !self.fresh_for_adoption(pair)?
++			|| self.pair(pair)?.as_ref() != Some(record)
++			|| self.user_ignore()? != user_ignore
++		{
++			return Ok(false);
++		}
++		for entry in entries {
++			self.upsert_entry_once(pair, entry)?;
++		}
++		for root in ignored_roots {
++			tx.execute(
++				"INSERT INTO ignored_roots (pair_id, rel_path) VALUES (?1, ?2)",
++				params![pair, root],
++			)?;
++		}
++		tx.execute(
++			"INSERT INTO classic_migration (pair_id, root_identity, pending_rules) VALUES (?1, ?2, ?3)",
++			params![pair, root_identity, rules],
++		)?;
++		if entries.iter().any(|entry| entry.kind == NodeKind::File) {
++			tx.execute(
++				"INSERT INTO classic_pending_rehash (pair_id) VALUES (?1)",
++				[pair],
++			)?;
++		}
++		self.mark_first_pass_completed(pair)?;
++		tx.commit()?;
++		Ok(true)
++	}
++
++	/// Complete the first ordinary rehash only once. Re-read each candidate inside the
++	/// transaction so a newer version, resolution or deletion cannot acquire its stale stamp.
++	pub(crate) fn refresh_migration_mtimes<I>(
++		&self,
++		pair: PairId,
++		candidates: impl FnOnce() -> I,
++	) -> rusqlite::Result<()>
++	where
++		I: Iterator<Item = (BaselineEntry, i64)>,
++	{
++		let tx = self.conn.unchecked_transaction()?;
++		let pending: bool = tx.query_row(
++			"SELECT EXISTS(SELECT 1 FROM classic_pending_rehash WHERE pair_id = ?1)",
++			[pair],
++			|row| row.get(0),
++		)?;
++		if !pending {
++			return Ok(());
++		}
++		tx.execute(
++			"DELETE FROM classic_pending_rehash WHERE pair_id = ?1",
++			[pair],
++		)?;
++		for (mut entry, mtime) in candidates() {
++			if entry.local_mtime.is_none()
++				&& self.entry(pair, &entry.rel_path)?.as_ref() == Some(&entry)
++			{
++				entry.local_mtime = Some(mtime);
++				self.upsert_entry_once(pair, &entry)?;
++			}
++		}
++		tx.commit()
++	}
++
+ 	pub(crate) fn delete_pair(&self, id: PairId) -> rusqlite::Result<()> {
+ 		// The `ON DELETE CASCADE` (with `foreign_keys = ON`) drops the pair's baseline rows.
+ 		self.conn
+diff --git a/filen-sdk-rs/src/sync_engine/baseline/tests.rs b/filen-sdk-rs/src/sync_engine/baseline/tests.rs
+index 336c5da..277b50d 100644
+--- a/filen-sdk-rs/src/sync_engine/baseline/tests.rs
++++ b/filen-sdk-rs/src/sync_engine/baseline/tests.rs
+@@ -3032,3 +3032,29 @@ fn unfinished_restores_reach_a_db_written_before_them_and_survive_a_reopen() {
+ 		std::fs::remove_file(format!("{}{suffix}", path.display())).ok();
+ 	}
+ }
++
++#[test]
++fn migration_adoption_rolls_back_rows_and_ignored_roots_if_proof_or_completed_marker_fails() {
++	let store = BaselineStore::open_in_memory().unwrap();
++	let (pair, _) = store
++		.create_pair("/pair", Uuid::new_v4(), SyncMode::TwoWay)
++		.unwrap();
++	let record = store.pair(pair).unwrap().unwrap();
++	store.conn.execute_batch("CREATE TRIGGER refuse_marker BEFORE UPDATE OF first_pass_completed ON sync_pairs BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END").unwrap();
++	assert!(
++		store
++			.adopt_verified(
++				&record,
++				"1:2",
++				"[]",
++				"",
++				&[dir_entry("folder")],
++				&BTreeSet::from(["ignored".to_string()])
++			)
++			.is_err()
++	);
++	assert!(store.fresh_for_adoption(pair).unwrap());
++	assert!(store.entries(pair).unwrap().is_empty());
++	assert!(store.ignored_roots(pair).unwrap().is_empty());
++	assert!(store.migration_proof(pair).unwrap().is_none());
++}
+diff --git a/filen-sdk-rs/src/sync_engine/engine/adoption.rs b/filen-sdk-rs/src/sync_engine/engine/adoption.rs
+new file mode 100644
+index 0000000..11b9b63
+--- /dev/null
++++ b/filen-sdk-rs/src/sync_engine/engine/adoption.rs
+@@ -0,0 +1,431 @@
++//! First-pass migration. Only the baseline transaction below can write a durable result.
++//! The ordinary sync executor (including trash migration and pruning) is never entered.
++
++use super::*;
++use crate::fs::file::{client_impl::FileReaderSharedClientExt, traits::HasFileInfo};
++use filen_types::crypto::Blake3Hash;
++use futures::AsyncReadExt;
++
++fn refused(reason: &str) -> Error {
++	Error::custom(
++		ErrorKind::InvalidState,
++		format!("cannot adopt the sync baseline: {reason}"),
++	)
++}
++
++impl SyncEngine {
++	/// Establish a fresh pair's first baseline when a full, conflict-free plan proves that
++	/// every visible path already agrees. Downloads hashless versions into a streaming hash.
++	/// Neither sync root is modified; rows and the first-pass marker commit atomically.
++	/// Use in a private fresh engine, before starting a watcher.
++	pub async fn adopt_matching_baseline(
++		&self,
++		pair: PairId,
++		rules: Vec<String>,
++	) -> Result<usize, Error> {
++		let result =
++			pass_panics_as_errors(pair, "the migration read", self.adopt_matching(pair, rules))
++				.await;
++		self.release_pair_cache(pair).await;
++		result
++	}
++
++	/// Check the identity of an adopted local root, and return any rules pinned for its first start.
++	pub async fn classic_migration_rules(
++		&self,
++		pair: PairId,
++	) -> Result<Option<Vec<String>>, Error> {
++		let store = self.pair_store(pair).await?;
++		let (record, proof) = off_store_db(&store, "reading migration provenance", move |s| {
++			Ok((s.pair(pair)?, s.migration_proof(pair)?))
++		})
++		.await?;
++		let Some((identity, rules)) = proof else {
++			return Ok(None);
++		};
++		let Some(record) = record else {
++			return Err(refused("unknown pair"));
++		};
++		if scan::migration::root_identity(Path::new(&record.local_root))? != identity {
++			return Err(refused("the registered local folder was replaced"));
++		}
++		rules
++			.as_deref()
++			.map(serde_json::from_str)
++			.transpose()
++			.map_err(|_| refused("invalid stored migration rules"))
++	}
++
++	/// The first explicit ordinary start accepted the rules; keep the permanent root identity.
++	pub async fn accept_classic_migration_rules(&self, pair: PairId) -> Result<(), Error> {
++		let store = self.pair_store(pair).await?;
++		off_store_db(&store, "accepting migration rules", move |s| {
++			s.accept_migration_rules(pair)
++		})
++		.await
++	}
++
++	async fn adopt_matching(&self, pair: PairId, rules: Vec<String>) -> Result<usize, Error> {
++		let gate = self.pass_gate(pair).await?;
++		let _reading = self.reading_lock(pair).await.lock_owned().await;
++		let store = self.pair_store(pair).await?;
++		if !off_store_db(&store, "checking the fresh pair", move |s| {
++			s.fresh_for_adoption(pair)
++		})
++		.await?
++		{
++			return Err(refused("the pair already has sync state or is paused"));
++		}
++		let generation = self.await_remote_view(pair, None, gate.halted()).await?;
++		let observations = self.observed.stamp();
++		let ignore_changes = self.user_ignore_changes();
++		let user_ignore = self.user_ignore().await?;
++		let root = PathBuf::from(self.registered_pair(pair)?.local_root);
++		let identity = scan::migration::root_identity(&root)?;
++		let witness = Arc::new(scan::migration::Witness::default());
++		let progress = Arc::new(WalkProgress::migration(Arc::clone(&witness)));
++		let prep = self.prepare(pair, None, Seeding::Skip, &progress).await?;
++		check_read(&prep)?;
++
++		let at = self.stage_at(pair);
++		let (mut prep, missing) = off_runtime("checking migration paths", move || {
++			let missing = compare_sides(&prep)?;
++			Ok::<_, Error>((prep, missing))
++		})
++		.await??;
++		let streamed: HashSet<_> = missing.iter().map(|n| n.remote_uuid).collect();
++		for mut node in missing {
++			if !gate.running() {
++				return Err(refused("the migration was interrupted"));
++			}
++			let expected = prep
++				.local_scan
++				.nodes
++				.of(&prep.baseline)
++				.at(&node.rel_path)
++				.and_then(|n| n.content_hash)
++				.ok_or_else(|| refused("local file hash unavailable"))?;
++			node.content_hash = Some(self.hash_version(&node, expected).await?);
++			prep.remote_view.nodes.insert(node.rel_path.clone(), node);
++		}
++
++		let remote_root = prep.record.remote_root;
++		let second = self.prepare(pair, None, Seeding::Skip, &progress).await?;
++		check_read(&second)?;
++		let (record, rows, ignored, identity) =
++			off_runtime("planning baseline adoption", move || {
++				verify_local_again(&prep, &second)?;
++				let first = prep.remote_view.nodes.of(&prep.baseline);
++				let current = second.remote_view.nodes.of(&second.baseline);
++				if first.len() != current.len() || prep.ignored_roots() != second.ignored_roots() {
++					return Err(refused("the remote tree or ignore rules changed"));
++				}
++				for (path, node) in first.iter() {
++					let Some(mut other) = current.at(&path) else {
++						return Err(refused("the remote tree changed"));
++					};
++					if streamed.contains(&node.remote_uuid) && other.content_hash.is_none() {
++						other.to_mut().content_hash = node.content_hash;
++					}
++					if *other != *node {
++						return Err(refused("a remote version or path changed"));
++					}
++				}
++				let rows = verified_rows(&prep, || Stage::create(at))?;
++				if witness.saw(&root.join(scan::QUARANTINE_DIR)) {
++					return Err(refused("the local root contains a Rust recovery bin"));
++				}
++				witness.verify()?;
++				if scan::migration::root_identity(&root)? != identity {
++					return Err(refused("the local root changed"));
++				}
++				let ignored = prep.ignored_roots();
++				Ok::<_, Error>((prep.record, rows, ignored, identity))
++			})
++			.await??;
++		if self.client.sync_root_converged(remote_root).await? != Some(generation)
++			|| self.observed.stamp() != observations
++			|| !gate.running()
++			|| ignore_changes.has_changed().unwrap_or(true)
++		{
++			return Err(refused(
++				"the listing, ignore rules or pair changed during verification",
++			));
++		}
++		let rules =
++			serde_json::to_string(&rules).map_err(|_| refused("cannot persist migration rules"))?;
++		let count = rows.len();
++		let committed = off_store_db(&store, "storing verified migration baseline", move |s| {
++			s.adopt_verified(&record, &identity, &rules, &user_ignore, &rows, &ignored)
++		})
++		.await?;
++		if !committed {
++			return Err(refused("the pair changed during verification"));
++		}
++		Ok(count)
++	}
++
++	async fn hash_version(
++		&self,
++		node: &RemoteNode,
++		expected: Blake3Hash,
++	) -> Result<Blake3Hash, Error> {
++		let info = self.client.get_file_with_info(node.remote_uuid).await?;
++		if info.versioned
++			|| info.trash
++			|| Some(info.file.stable_uuid()) != node.stable_uuid
++			|| info.file.size() != node.size
++		{
++			return Err(refused(&format!(
++				"the hashless remote version changed at {:?}",
++				node.rel_path
++			)));
++		}
++		let mut reader = self.client.get_file_reader(&info.file);
++		verify_content(&mut reader, node.size, expected, &node.rel_path).await
++	}
++}
++
++/// A clean ordinary full pass just hashed the files that the migration deliberately left
++/// uncached. Keep their observed mtimes so future whole reads can use the normal fast path.
++pub(super) async fn refresh_mtimes(store: &SharedStore, prep: Prepared) -> Result<(), Error> {
++	let pair = prep.record.id;
++	off_store_db(store, "caching verified local timestamps", move |store| {
++		let local = prep.local_scan.nodes.of(&prep.baseline);
++		let remote = prep.remote_view.nodes.of(&prep.baseline);
++		store.refresh_migration_mtimes(pair, || {
++			prep.baseline.uncarryable_paths().filter_map(|path| {
++				let row = prep.baseline.get(&path)?;
++				let here = local.at(&path)?;
++				let there = remote.at(&path)?;
++				let hash = row.content_hash?;
++				(row.state == BaselineState::Synced
++					&& row.kind == NodeKind::File
++					&& row.local_mtime.is_none()
++					&& here.kind == NodeKind::File
++					&& there.kind == NodeKind::File
++					&& here.content_hash == Some(hash)
++					&& row.agreed_hash == Some(hash)
++					&& row.size == Some(here.size)
++					&& here.size == there.size
++					&& row.remote_uuid == Some(there.remote_uuid)
++					&& row.remote_stable_uuid == there.stable_uuid
++					&& row.remote_modified == Some(there.modified_millis)
++					&& there.content_hash.is_none_or(|h| h == hash))
++				.then_some((row, here.mtime_millis))
++			})
++		})
++	})
++	.await
++}
++
++/// The byte count catches a short stream before its digest can become migration evidence.
++async fn verify_content(
++	reader: &mut (impl futures::AsyncRead + Unpin),
++	size: u64,
++	expected: Blake3Hash,
++	path: &str,
++) -> Result<Blake3Hash, Error> {
++	let mut hash = blake3::Hasher::new();
++	let mut buffer = vec![0; 64 * 1024];
++	loop {
++		let n = reader.read(&mut buffer).await?;
++		if n == 0 {
++			break;
++		}
++		hash.update(&buffer[..n]);
++		if hash.count() > size {
++			return Err(refused("the remote byte count differs from its listing"));
++		}
++	}
++	if hash.count() != size {
++		return Err(refused("the remote content ended early"));
++	}
++	let actual: Blake3Hash = hash.finalize().into();
++	if actual != expected {
++		return Err(refused(&format!("file contents differ at {path:?}")));
++	}
++	Ok(actual)
++}
++
++fn check_read(prep: &Prepared) -> Result<(), Error> {
++	if let Some(reason) = adoption_refusal(collision_refusal(prep), &screen_state(prep)) {
++		return Err(refused(&reason));
++	}
++	if !prep.baseline.is_empty() || prep.record.first_pass_completed || prep.record.paused {
++		return Err(refused("the pair is no longer fresh"));
++	}
++	if !prep.local_scan.errors.is_empty()
++		|| !prep.remote_rule_errors.is_empty()
++		|| !prep.unsyncable().is_empty()
++		|| !prep.blocked_rules().is_empty()
++		|| !prep.remote_view.held_paths.is_empty()
++		|| !prep.remote_view.skipped.is_empty()
++		|| !prep.facts.invalid_names.is_empty()
++		|| !prep.local_scan.stale_downloads.is_empty()
++	{
++		return Err(refused(
++			"a scan error, ambiguous path, ignore rule or pending cleanup requires review",
++		));
++	}
++	Ok(())
++}
++
++pub(super) fn verify_local_again(first: &Prepared, second: &Prepared) -> Result<(), Error> {
++	let before = first.local_scan.nodes.of(&first.baseline);
++	let after = second.local_scan.nodes.of(&second.baseline);
++	if before.len() != after.len() {
++		return Err(refused("local paths changed during verification"));
++	}
++	for (path, node) in before.iter() {
++		if after.at(&path).as_deref() != Some(node.as_ref()) {
++			return Err(refused(&format!(
++				"local content or identity changed at {path:?}"
++			)));
++		}
++	}
++	Ok(())
++}
++
++/// Exact path and kind on both sides, even in a mode whose planner ignores destination-only
++/// items. Never use a timestamp, size, or matching absence of hashes as proof of content.
++pub(super) fn compare_sides(prep: &Prepared) -> Result<Vec<RemoteNode>, Error> {
++	let local = prep.local_scan.nodes.of(&prep.baseline);
++	let remote = prep.remote_view.nodes.of(&prep.baseline);
++	if local.len() > remote.len()
++		&& let Some(path) = local.paths().find(|p| !remote.holds(p))
++	{
++		return Err(refused(&format!(
++			"the local-only path {path:?} needs review"
++		)));
++	}
++	let mut missing = Vec::new();
++	for (path, node) in remote.iter() {
++		let Some(here) = local.at(&path) else {
++			return Err(refused(&format!(
++				"the remote-only path {path:?} needs review"
++			)));
++		};
++		if here.rel_path != node.rel_path || here.kind != node.kind || node.remote_uuid.is_nil() {
++			return Err(refused(&format!(
++				"path, kind or remote identity differs at {path:?}"
++			)));
++		}
++		if node.kind == NodeKind::File {
++			if here.size != node.size || here.content_hash.is_none() || node.stable_uuid.is_none() {
++				return Err(refused(&format!(
++					"file length or identity differs at {path:?}"
++				)));
++			}
++			if let Some(hash) = node.content_hash {
++				if Some(hash) != here.content_hash {
++					return Err(refused(&format!("file contents differ at {path:?}")));
++				}
++			} else {
++				missing.push(node.into_owned());
++			}
++		}
++	}
++	Ok(missing)
++}
++
++pub(super) fn verified_rows(
++	prep: &Prepared,
++	stage: impl FnOnce() -> Result<Stage, Error>,
++) -> Result<Vec<BaselineEntry>, Error> {
++	let screened = reconcile_and_screen(prep, screen_state(prep), stage)?;
++	if !screened.conflicts.is_empty()
++		|| screened.reason.is_some()
++		|| screened.count(Rows::Held)? != 0
++		|| screened.dropped != 0
++		|| screened.deferred_paths != 0
++	{
++		return Err(refused("the plan contains conflicts, held or skipped work"));
++	}
++	let local = prep.local_scan.nodes.of(&prep.baseline);
++	let remote = prep.remote_view.nodes.of(&prep.baseline);
++	let actions = prep.planned(&screened, Rows::Safe)?;
++	if actions.len() != local.len() || actions.len() != remote.len() {
++		return Err(refused("the plan does not account for every path"));
++	}
++	let mut rows = Vec::with_capacity(actions.len());
++	for action in actions {
++		if action.kind != super::super::outcome::PlannedActionKind::AdoptBaseline {
++			return Err(refused("the plan would change sync data"));
++		}
++		let path = &action.rel_path;
++		let Some((here, there)) = local.at(path).zip(remote.at(path)) else {
++			return Err(refused("the action has no matching pair of paths"));
++		};
++		if here.kind != there.kind
++			|| (here.kind == NodeKind::File
++				&& (here.content_hash.is_none()
++					|| here.content_hash != there.content_hash
++					|| here.size != there.size))
++		{
++			return Err(refused("content is unverified"));
++		}
++		let mut row = apply::converged_row(path, &here, &there);
++		// A user may edit between this review and first start, preserving length and mtime.
++		// Force the normal scanner to re-hash until it records its own local observation.
++		if row.kind == NodeKind::File {
++			row.local_mtime = None;
++		}
++		rows.push(row);
++	}
++	Ok(rows)
++}
++
++#[cfg(test)]
++mod tests {
++	use super::*;
++
++	#[tokio::test]
++	async fn migration_adoption_hashes_actual_bytes_and_refuses_short_and_long_streams() {
++		let bytes = vec![b'x'; 180000];
++		let size = bytes.len() as u64;
++		let expected = blake3::hash(&bytes).into();
++		assert_eq!(
++			verify_content(&mut &bytes[..], size, expected, "a")
++				.await
++				.unwrap(),
++			expected
++		);
++		assert!(
++			verify_content(&mut &bytes[..], size + 1, expected, "a")
++				.await
++				.is_err()
++		);
++		assert!(
++			verify_content(&mut &bytes[..], size - 1, expected, "a")
++				.await
++				.is_err()
++		);
++		let mut different = bytes;
++		different[100000] ^= 1;
++		assert!(
++			verify_content(&mut &different[..], size, expected, "a")
++				.await
++				.is_err()
++		);
++	}
++
++	#[cfg(unix)]
++	#[test]
++	fn migration_adoption_refuses_symlink_replacement_including_ancestor_components() {
++		let tmp = tempfile::tempdir().unwrap();
++		let root = tmp.path().canonicalize().unwrap();
++		let dir = root.join("data");
++		let other = root.join("other");
++		std::fs::create_dir(&dir).unwrap();
++		std::fs::create_dir(&other).unwrap();
++		std::fs::write(dir.join("a"), b"same").unwrap();
++		std::fs::write(other.join("a"), b"same").unwrap();
++		let w = scan::migration::Witness::default();
++		w.open(&dir.join("a")).unwrap();
++		std::fs::rename(&dir, root.join("old")).unwrap();
++		std::os::unix::fs::symlink(&other, &dir).unwrap();
++		assert!(w.open(&dir.join("a")).is_err());
++		assert!(w.verify().is_err());
++	}
++}
+diff --git a/filen-sdk-rs/src/sync_engine/engine/mod.rs b/filen-sdk-rs/src/sync_engine/engine/mod.rs
+index 81adb39..c503af0 100644
+--- a/filen-sdk-rs/src/sync_engine/engine/mod.rs
++++ b/filen-sdk-rs/src/sync_engine/engine/mod.rs
+@@ -4,6 +4,8 @@
+ //! enumerate the remote subtree from the cache, build the remote view — shared by `plan_pair` (a
+ //! dry run) and `sync_once` (plan + guard + apply + baseline advance).
+ 
++mod adoption;
++
+ use std::{
+ 	borrow::Cow,
+ 	collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+@@ -5111,6 +5113,7 @@ impl SyncEngine {
+ 		view: &RemoteView,
+ 		rule_files: Vec<String>,
+ 		user_ignore: &str,
++		migration: Option<&scan::migration::Witness>,
+ 	) -> RemoteRules {
+ 		let (user, user_error) = match parse_user_ignore(user_ignore) {
+ 			Ok(source) => (Some(source), None),
+@@ -5124,6 +5127,7 @@ impl SyncEngine {
+ 			.remove(&record.id)
+ 			.unwrap_or_default();
+ 		let local_root = Path::new(&record.local_root);
++		let migration_rule_error = std::sync::Mutex::new(None);
+ 		let client = &self.client;
+ 		let mut rules = load_remote_rules(
+ 			record.mode,
+@@ -5137,6 +5141,22 @@ impl SyncEngine {
+ 			// remote copy: a stat, and a listing where one is found. A file on disk the scan cannot read
+ 			// is still the scan's to block, so the remote copy is not read over it.
+ 			|dir| {
++				if let Some(witness) = migration {
++					let found = witness.children(&local_root.join(dir)).and_then(|paths| {
++						for path in paths {
++							if path.file_name() == Some(std::ffi::OsStr::new(".filenignore")) {
++								return Ok(witness.open(&path)?.metadata()?.is_file());
++							}
++						}
++						Ok(false)
++					});
++					return found.unwrap_or_else(|err| {
++						*migration_rule_error.lock().expect("migration ignore read") = Some(
++							format!("cannot verify the local ignore source at {dir:?}: {err}"),
++						);
++						true
++					});
++				}
+ 				scan::rule_file_metadata(&names::on_disk(local_root, dir, Leaf::Existing))
+ 					.map_or(true, |found| found.is_some())
+ 			},
+@@ -5152,6 +5172,12 @@ impl SyncEngine {
+ 			.lock()
+ 			.await
+ 			.insert(record.id, mem::take(&mut rules.bodies));
++		if let Some(error) = migration_rule_error
++			.into_inner()
++			.expect("migration ignore read")
++		{
++			rules.errors.push(error);
++		}
+ 		if let Some(error) = user_error {
+ 			rules.blocked.insert(String::new());
+ 			rules.errors.push(error.to_string());
+@@ -5470,6 +5496,7 @@ impl SyncEngine {
+ 				&view,
+ 				rule_files,
+ 				&inputs.user_ignore,
++				None,
+ 			)
+ 			.await;
+ 		super::step("remote_rules");
+@@ -5893,6 +5920,7 @@ impl SyncEngine {
+ 				&view,
+ 				rule_file_paths(&view, &baseline),
+ 				&user_ignore,
++				progress.migration.as_deref(),
+ 			)
+ 			.await;
+ 		// Rules come from the side that is the source of truth, plus a pulling pair's local root file
+@@ -7368,9 +7396,19 @@ impl SyncEngine {
+ 		let retrying = owed.is_some();
+ 		if !retrying {
+ 			let synced = match self.pair_store(pair).await {
+-				Ok(store) => off_store(&store, move |store| has_synced(store, pair))
+-					.await
+-					.and_then(|synced| synced),
++				Ok(store) => off_store(&store, move |store| {
++					if has_synced(store, pair)? {
++						return Ok(true);
++					}
++					// A migrated pair has already accounted for every live item, even if it
++					// had no rows to adopt. Leave Classic recovery folders in place.
++					Ok(store
++						.migration_proof(pair)
++						.map_err(|e| db_error(e, "reading migration provenance"))?
++						.is_some())
++				})
++				.await
++				.and_then(|synced| synced),
+ 				Err(e) => Err(e),
+ 			};
+ 			match synced {
+@@ -7964,6 +8002,20 @@ impl SyncEngine {
+ 			self.note_first_pass(pair, &prep, &state, &mut report).await;
+ 			self.note_restore_landed(pair, &prep, &state, &mut report)
+ 				.await;
++			if prep.record.first_pass_completed
++				&& prep.baseline.carryable_rows() < prep.baseline.len()
++				&& completes_first_pass(&prep, &state, &report)
++				&& report.errors.is_empty()
++				&& report.conflicts.is_empty()
++				&& report.unsyncable.is_empty()
++				&& report.deferred_paths == 0
++				&& report.dropped_actions == 0
++				&& gate.running()
++				&& let Err(error) = adoption::refresh_mtimes(&store, prep).await
++			{
++				report.errors.push(error.to_string());
++			}
++
+ 			observer(SyncEvent::PassCompleted {
+ 				report: report.clone(),
+ 			});
+diff --git a/filen-sdk-rs/src/sync_engine/engine/tests.rs b/filen-sdk-rs/src/sync_engine/engine/tests.rs
+index fb348b2..8bd9c5a 100644
+--- a/filen-sdk-rs/src/sync_engine/engine/tests.rs
++++ b/filen-sdk-rs/src/sync_engine/engine/tests.rs
+@@ -14713,3 +14713,213 @@ async fn only_a_pass_after_a_full_local_disk_measures_the_volume() {
+ 	engine.remove_pair(pair).await.unwrap();
+ 	assert!(engine.local_full.lock().await.is_empty());
+ }
++
++/// The real migration entry point and normal dry-run planner, with no login, network or user data.
++#[cfg(unix)]
++#[tokio::test]
++async fn migration_adoption_persists_a_verified_baseline_and_keeps_future_edits_visible() {
++	let dir = tempfile::tempdir().unwrap();
++	let root = dir.path().join("local");
++	std::fs::create_dir(&root).unwrap();
++	let root = root.canonicalize().unwrap();
++	let file = root.join("a.bin");
++	let original = b"1234567";
++	std::fs::write(&file, original).unwrap();
++
++	let account = Uuid::from_u128(1);
++	let remote_root = Uuid::from_u128(2);
++	let cache = dir.path().join("cache.db");
++	let mut state = CacheState::new_on_path(&cache, account);
++	state
++		.upsert_dirs([&cacheable_dir(remote_root, account, "pair")].into_iter())
++		.unwrap();
++	let mut remote = cacheable_file(Uuid::from_u128(3), remote_root, "a.bin");
++	remote.hash = Some(blake3::hash(original).into());
++	let nested = Uuid::from_u128(4);
++	let rules_text = b"*.tmp\n!kept.tmp\n";
++	std::fs::create_dir(root.join("nested")).unwrap();
++	std::fs::write(root.join("nested/file"), original).unwrap();
++	std::fs::write(root.join(".filenignore"), rules_text).unwrap();
++	std::fs::write(root.join("nested/drop.tmp"), b"local ignored bytes").unwrap();
++	let mut nested_file = cacheable_file(Uuid::from_u128(5), nested, "file");
++	nested_file.hash = remote.hash;
++	let mut rule_file = cacheable_file(Uuid::from_u128(6), remote_root, ".filenignore");
++	rule_file.hash = Some(blake3::hash(rules_text).into());
++	rule_file.size = rules_text.len() as u64;
++	let ignored = cacheable_file(Uuid::from_u128(7), nested, "drop.tmp");
++	state
++		.upsert_dirs([&cacheable_dir(nested, remote_root, "nested")].into_iter())
++		.unwrap();
++	state
++		.upsert_files([&remote, &nested_file, &rule_file, &ignored].into_iter())
++		.unwrap();
++	state.set_watermark(1).unwrap();
++	state.add_converged_roots(&[remote_root]).unwrap();
++	let client = Arc::new(offline_client());
++	client.configure_cache(cache, |_| {}).await.unwrap();
++	let db = dir.path().join("sync.db");
++	let engine = SyncEngine::open(Arc::clone(&client), db.clone())
++		.await
++		.unwrap();
++	let (pair, _) = locked(&engine.control)
++		.create_pair(root.to_str().unwrap(), remote_root, SyncMode::TwoWay)
++		.unwrap();
++	let rules = vec!["*.tmp".to_string(), "!kept.tmp".to_string()];
++	std::fs::write(&file, b"7654321").unwrap();
++	assert!(
++		engine
++			.adopt_matching_baseline(pair, rules.clone())
++			.await
++			.is_err()
++	);
++	assert!(stored_paths(&engine, pair).await.is_empty());
++	assert!(!engine.registered_pair(pair).unwrap().first_pass_completed);
++	assert_eq!(std::fs::read(&file).unwrap(), b"7654321");
++	std::fs::write(&file, original).unwrap();
++	let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
++	assert_eq!(
++		engine
++			.adopt_matching_baseline(pair, rules.clone())
++			.await
++			.unwrap(),
++		4
++	);
++	assert!(
++		engine
++			.adopt_matching_baseline(pair, rules.clone())
++			.await
++			.is_err()
++	);
++	drop(engine);
++	let engine = SyncEngine::open(client, db).await.unwrap();
++	// A new subscription starts the offline cache worker. Its normal startup invalidates
++	// the previous process's listing; restore the synthetic server's completed listing.
++	state.add_converged_roots(&[remote_root]).unwrap();
++	state.set_watermark(1).unwrap();
++	assert!(engine.registered_pair(pair).unwrap().first_pass_completed);
++	assert_eq!(
++		engine.classic_migration_rules(pair).await.unwrap(),
++		Some(rules)
++	);
++	assert_eq!(
++		std::fs::read(root.join("nested/drop.tmp")).unwrap(),
++		b"local ignored bytes"
++	);
++	assert_eq!(
++		stored_paths(&engine, pair).await,
++		[".filenignore", "a.bin", "nested", "nested/file"]
++	);
++	let plan = engine.plan_pair(pair).await.unwrap();
++	assert!(plan.actions.is_empty() && plan.conflicts.is_empty() && plan.held.is_empty());
++	let row = locked(&engine.pair_store(pair).await.unwrap())
++		.entry(pair, "a.bin")
++		.unwrap()
++		.unwrap();
++	assert_eq!(row.remote_uuid, Some(remote.uuid));
++	assert_eq!(row.remote_stable_uuid, Some(remote.stable_uuid));
++	assert_eq!(row.content_hash, remote.hash);
++	assert_eq!(row.agreed_hash, remote.hash);
++	assert!(row.local_mtime.is_none());
++	engine.accept_classic_migration_rules(pair).await.unwrap();
++	assert_eq!(engine.classic_migration_rules(pair).await.unwrap(), None);
++	std::fs::write(&file, b"7654321").unwrap();
++	std::fs::OpenOptions::new()
++		.write(true)
++		.open(&file)
++		.unwrap()
++		.set_modified(mtime)
++		.unwrap();
++	assert_eq!(
++		engine.plan_pair(pair).await.unwrap().actions[0].kind,
++		super::super::outcome::PlannedActionKind::UploadFile
++	);
++	std::fs::write(&file, original).unwrap();
++	let report = engine.sync_once(pair).await.unwrap();
++	assert!(
++		report.errors.is_empty() && report.conflicts.is_empty() && report.guard.is_none(),
++		"{report:?}"
++	);
++	let store = engine.pair_store(pair).await.unwrap();
++	assert!(
++		locked(&store)
++			.entry(pair, "a.bin")
++			.unwrap()
++			.unwrap()
++			.local_mtime
++			.is_some()
++	);
++	std::fs::rename(&root, dir.path().join("renamed")).unwrap();
++	std::fs::create_dir(&root).unwrap();
++	assert!(engine.classic_migration_rules(pair).await.is_err());
++}
++
++#[test]
++fn migration_adoption_rejects_one_sided_deletions_in_every_mode_and_tracks_hashless_versions() {
++	let hash = blake3::hash(b"same").into();
++	let uuid = Uuid::from_u128(42);
++	for mode in [
++		SyncMode::TwoWay,
++		SyncMode::LocalToRemote,
++		SyncMode::RemoteToLocal,
++		SyncMode::LocalBackup,
++		SyncMode::RemoteBackup,
++	] {
++		let local = local_file("a", hash);
++		let mut remote = remote_file("a", uuid, hash, 4);
++		remote.modified_millis = 765000;
++		for (l, r) in [
++			(vec![local.clone()], vec![]),
++			(vec![], vec![remote.clone()]),
++		] {
++			let prep = prepared(
++				mode,
++				HashMap::new(),
++				l,
++				view(r, vec![], &[]),
++				HashMap::new(),
++			);
++			assert!(adoption::compare_sides(&prep).is_err());
++		}
++		let mkprep = |remote, local| {
++			prepared(
++				mode,
++				HashMap::new(),
++				vec![local],
++				view(vec![remote], vec![], &[]),
++				HashMap::new(),
++			)
++		};
++		let equal = mkprep(remote.clone(), local.clone());
++		assert!(adoption::compare_sides(&equal).unwrap().is_empty());
++		let different = mkprep(
++			remote.clone(),
++			local_file("a", blake3::hash(b"edit").into()),
++		);
++		assert!(adoption::compare_sides(&different).is_err());
++		assert!(adoption::verify_local_again(&equal, &different).is_err());
++		let (_dir, stage) = Stage::in_temp_dir();
++		let row = adoption::verified_rows(&equal, || Ok(stage))
++			.unwrap()
++			.pop()
++			.unwrap();
++		remote.content_hash = None;
++		assert_eq!(
++			adoption::compare_sides(&mkprep(remote.clone(), local.clone())).unwrap(),
++			[remote.clone()]
++		);
++		let first = prepared(
++			mode,
++			HashMap::from([("a".to_owned(), row)]),
++			vec![local],
++			view(vec![remote], vec![], &[]),
++			HashMap::new(),
++		);
++		let (_dir, stage) = Stage::in_temp_dir();
++		let screened = reconcile_and_screen(&first, screen_state(&first), || Ok(stage)).unwrap();
++		assert!(
++			screened.conflicts.is_empty()
++				&& screened.count(Rows::Safe).unwrap() == 0
++				&& screened.count(Rows::Held).unwrap() == 0
++		);
++	}
++}
+diff --git a/filen-sdk-rs/src/sync_engine/scan/migration.rs b/filen-sdk-rs/src/sync_engine/scan/migration.rs
+new file mode 100644
+index 0000000..a61b0d4
+--- /dev/null
++++ b/filen-sdk-rs/src/sync_engine/scan/migration.rs
+@@ -0,0 +1,151 @@
++//! Read-only migration walk. Open every component relative to its preceding directory with
++//! O_NOFOLLOW. Remember the change time and identity through the entire comparison, including
++//! directories (which detect entries created, removed or renamed during the walk).
++use std::{
++	collections::HashMap,
++	fs::{File, Metadata},
++	io,
++	path::{Path, PathBuf},
++	sync::Mutex,
++};
++
++#[derive(Debug, Default)]
++pub(crate) struct Witness {
++	stamps: Mutex<HashMap<PathBuf, Stamp>>,
++}
++
++#[cfg(unix)]
++type Stamp = (u64, u64, i64, i64, u64);
++#[cfg(not(unix))]
++type Stamp = ();
++
++#[cfg(unix)]
++fn stamp(m: &Metadata) -> Stamp {
++	use std::os::unix::fs::MetadataExt;
++	(m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.size())
++}
++#[cfg(not(unix))]
++fn stamp(_: &Metadata) -> Stamp {}
++
++#[cfg(unix)]
++fn open_beneath(path: &Path) -> io::Result<File> {
++	use nix::{
++		fcntl::{AtFlags, OFlag, open, openat},
++		sys::stat::{Mode, SFlag, fstatat},
++	};
++	use std::path::Component;
++	let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
++	let mut components = path.components().peekable();
++	if components.next() != Some(Component::RootDir) {
++		return Err(io::Error::other(
++			"migration requires a canonical absolute path",
++		));
++	}
++	let mut fd = open(Path::new("/"), flags | OFlag::O_DIRECTORY, Mode::empty())?;
++	while let Some(component) = components.next() {
++		let Component::Normal(name) = component else {
++			return Err(io::Error::other("invalid path component"));
++		};
++		let mode = fstatat(&fd, name, AtFlags::AT_SYMLINK_NOFOLLOW)?.st_mode;
++		let kind = SFlag::from_bits_truncate(mode) & SFlag::S_IFMT;
++		if kind != SFlag::S_IFREG && kind != SFlag::S_IFDIR {
++			return Err(io::Error::other(
++				"symlink or special file requires migration review",
++			));
++		}
++		let open_flags = if components.peek().is_some() || kind == SFlag::S_IFDIR {
++			flags | OFlag::O_DIRECTORY
++		} else {
++			flags
++		};
++		fd = openat(&fd, name, open_flags, Mode::empty())?;
++	}
++	let file = File::from(fd);
++	let metadata = file.metadata()?;
++	if !metadata.is_file() && !metadata.is_dir() {
++		return Err(io::Error::other("unexpected file type"));
++	}
++	Ok(file)
++}
++#[cfg(not(unix))]
++fn open_beneath(_: &Path) -> io::Result<File> {
++	Err(io::Error::other("migration requires macOS or Linux"))
++}
++
++#[cfg(unix)]
++pub(crate) fn root_identity(path: &Path) -> io::Result<String> {
++	use std::os::unix::fs::MetadataExt;
++	let m = open_beneath(path)?.metadata()?;
++	if !m.is_dir() {
++		return Err(io::Error::other(
++			"the registered root is no longer a directory",
++		));
++	}
++	Ok(format!("{}:{}", m.dev(), m.ino()))
++}
++#[cfg(not(unix))]
++pub(crate) fn root_identity(_: &Path) -> io::Result<String> {
++	Err(io::Error::other("migration requires macOS or Linux"))
++}
++
++impl Witness {
++	fn note(&self, path: &Path, meta: &Metadata) -> io::Result<()> {
++		use std::collections::hash_map::Entry;
++		match self
++			.stamps
++			.lock()
++			.expect("migration witness")
++			.entry(path.to_owned())
++		{
++			Entry::Occupied(entry) if entry.get() != &stamp(meta) => {
++				Err(io::Error::other("local tree changed during migration"))
++			}
++			Entry::Vacant(entry) => {
++				entry.insert(stamp(meta));
++				Ok(())
++			}
++			_ => Ok(()),
++		}
++	}
++
++	pub(crate) fn open(&self, path: &Path) -> io::Result<File> {
++		let file = open_beneath(path)?;
++		self.note(path, &file.metadata()?)?;
++		Ok(file)
++	}
++
++	#[cfg(unix)]
++	pub(crate) fn children(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
++		use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
++		let dir = nix::dir::Dir::from_fd(self.open(path)?.into())?;
++		let mut entries = Vec::new();
++		for entry in dir {
++			let entry = entry?;
++			let name = entry.file_name().to_bytes();
++			if name != b"." && name != b".." {
++				entries.push(path.join(OsStr::from_bytes(name)));
++			}
++		}
++		Ok(entries)
++	}
++	#[cfg(not(unix))]
++	pub(crate) fn children(&self, _: &Path) -> io::Result<Vec<PathBuf>> {
++		Err(io::Error::other("migration requires macOS or Linux"))
++	}
++
++	pub(crate) fn saw(&self, path: &Path) -> bool {
++		self.stamps
++			.lock()
++			.expect("migration witness")
++			.contains_key(path)
++	}
++
++	pub(crate) fn verify(&self) -> io::Result<()> {
++		for (path, expected) in self.stamps.lock().expect("migration witness").iter() {
++			if &stamp(&open_beneath(path)?.metadata()?) != expected {
++				return Err(io::Error::other("local tree changed during migration"));
++			}
++		}
++		Ok(())
++	}
++}
+diff --git a/filen-sdk-rs/src/sync_engine/scan/mod.rs b/filen-sdk-rs/src/sync_engine/scan/mod.rs
+index bf7596d..90c72bc 100644
+--- a/filen-sdk-rs/src/sync_engine/scan/mod.rs
++++ b/filen-sdk-rs/src/sync_engine/scan/mod.rs
+@@ -33,6 +33,7 @@
+ // The paths that left a read incomplete.
+ mod gaps;
+ // How far a whole walk has got, and the events a pass reports it with.
++pub(crate) mod migration;
+ mod progress;
+ 
+ use std::{
+@@ -650,7 +651,10 @@ fn hash_file_counted(
+ 	progress: &WalkProgress,
+ ) -> std::io::Result<Blake3Hash> {
+ 	let mut read = progress.hash_read(size);
+-	let file = std::fs::File::open(path)?;
++	let file = match &progress.migration {
++		Some(witness) => witness.open(path)?,
++		None => std::fs::File::open(path)?,
++	};
+ 	let mut hasher = blake3::Hasher::new();
+ 	hasher.update_reader(read.reader(&file))?;
+ 	Ok(hasher.finalize().into())
+@@ -805,19 +809,52 @@ pub(super) fn load_rule_file(
+ 	rules: &mut IgnoreRules,
+ 	blocked: &mut BTreeSet<String>,
+ 	errors: &mut Vec<ScanError>,
++) {
++	load_rule_file_with(
++		root, dir, dir_path, rule_files, rules, blocked, errors, None,
++	);
++}
++
++#[allow(clippy::too_many_arguments)]
++fn load_rule_file_with(
++	root: &Path,
++	dir: &str,
++	dir_path: &Path,
++	rule_files: &RuleFiles,
++	rules: &mut IgnoreRules,
++	blocked: &mut BTreeSet<String>,
++	errors: &mut Vec<ScanError>,
++	witness: Option<&migration::Witness>,
+ ) {
+ 	let rel_path = match dir {
+ 		"" => FILENIGNORE.to_owned(),
+ 		dir => format!("{dir}/{FILENIGNORE}"),
+ 	};
+-	let read = rule_file_metadata(dir_path).and_then(|found| {
++	let file_path = dir_path.join(FILENIGNORE);
++	let found = match witness {
++		Some(witness) => witness.children(dir_path).and_then(|entries| {
++			if entries
++				.iter()
++				.any(|p| p.file_name() == Some(OsStr::new(FILENIGNORE)))
++			{
++				Ok(Some(witness.open(&file_path)?.metadata()?).filter(|m| m.is_file()))
++			} else {
++				Ok(None)
++			}
++		}),
++		None => rule_file_metadata(dir_path),
++	};
++	let read = found.and_then(|found| {
+ 		found
+ 			.map(|_| {
+ 				// One byte past the cap is enough to refuse the file without reading all of it.
+ 				let mut bytes = Vec::new();
+-				std::fs::File::open(dir_path.join(FILENIGNORE))?
+-					.take(MAX_RULE_FILE_BYTES + 1)
+-					.read_to_end(&mut bytes)?;
++				match witness {
++					Some(w) => w.open(&file_path)?,
++					None => std::fs::File::open(&file_path)?,
++				}
++				.take(MAX_RULE_FILE_BYTES + 1)
++				.read_to_end(&mut bytes)?;
+ 				Ok(bytes)
+ 			})
+ 			.transpose()
+@@ -827,7 +864,7 @@ pub(super) fn load_rule_file(
+ 		Ok(None) => return,
+ 		// A directory that cannot be listed is the walk's to handle: it leaves the scan incomplete on
+ 		// its own, and reports why unless the directory changed under the walk.
+-		Err(_) if std::fs::read_dir(dir_path).is_err() => return,
++		Err(_) if witness.is_none() && std::fs::read_dir(dir_path).is_err() => return,
+ 		Err(source) => {
+ 			blocked.insert(dir.to_owned());
+ 			record(errors, root, ScanError::Io { rel_path, source });
+@@ -1479,7 +1516,7 @@ fn scan_local_watched<S: ScanSink>(
+ 	let canonical_root = std::fs::canonicalize(root).ok();
+ 
+ 	if start_depth == 0 && rule_files.reads("") {
+-		load_rule_file(
++		load_rule_file_with(
+ 			root,
+ 			"",
+ 			root,
+@@ -1487,6 +1524,7 @@ fn scan_local_watched<S: ScanSink>(
+ 			&mut rules,
+ 			&mut ignore_blocked,
+ 			&mut rule_errors,
++			progress.migration.as_deref(),
+ 		);
+ 	}
+ 
+@@ -1534,6 +1572,7 @@ fn scan_local_watched<S: ScanSink>(
+ 		// An entry is keyed once for the filter and the read alike. A refused directory is skipped,
+ 		// so nothing under it is listed.
+ 		let mut walker = Walk::new(&start_path);
++		walker.migration.clone_from(&progress.migration);
+ 		'walk: while let Some(entry) = walker.next() {
+ 			while window.listed.len() >= READ_WINDOW {
+ 				if stopped() {
+@@ -1583,7 +1622,9 @@ fn scan_local_watched<S: ScanSink>(
+ 					if !is_dir && entry.path().extension() == Some(OsStr::new(DOWNLOAD_TMP_EXT)) {
+ 						// One a killed download left behind is collected for the pass to remove: no
+ 						// cleanup of its own will ever run, and nothing else would see it.
+-						if !entry.path_is_symlink() && is_stale_download(entry.path(), now) {
++						if progress.migration.is_some()
++							|| (!entry.path_is_symlink() && is_stale_download(entry.path(), now))
++						{
+ 							stale_downloads.push(entry.path().to_path_buf());
+ 						}
+ 						break 'filter false;
+@@ -1633,7 +1674,7 @@ fn scan_local_watched<S: ScanSink>(
+ 				&& let Some(rel_path) = rel_path.as_deref()
+ 				&& rule_files.reads(rel_path)
+ 			{
+-				load_rule_file(
++				load_rule_file_with(
+ 					root,
+ 					rel_path,
+ 					entry.path(),
+@@ -1641,6 +1682,7 @@ fn scan_local_watched<S: ScanSink>(
+ 					&mut rules,
+ 					&mut ignore_blocked,
+ 					&mut rule_errors,
++					progress.migration.as_deref(),
+ 				);
+ 			}
+ 
+diff --git a/filen-sdk-rs/src/sync_engine/scan/progress.rs b/filen-sdk-rs/src/sync_engine/scan/progress.rs
+index 6c4a128..ca7a1bc 100644
+--- a/filen-sdk-rs/src/sync_engine/scan/progress.rs
++++ b/filen-sdk-rs/src/sync_engine/scan/progress.rs
+@@ -28,6 +28,7 @@ pub(crate) const SCAN_PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
+ /// loads the "hashed" pair first, with `Acquire`: so no snapshot shows more hashed than to hash.
+ #[derive(Debug, Default)]
+ pub(crate) struct WalkProgress {
++	pub(crate) migration: Option<std::sync::Arc<super::migration::Witness>>,
+ 	entries: AtomicU64,
+ 	files_to_hash: AtomicU64,
+ 	bytes_to_hash: AtomicU64,
+@@ -36,6 +37,13 @@ pub(crate) struct WalkProgress {
+ }
+ 
+ impl WalkProgress {
++	pub(crate) fn migration(witness: std::sync::Arc<super::migration::Witness>) -> Self {
++		Self {
++			migration: Some(witness),
++			..Self::default()
++		}
++	}
++
+ 	/// One more entry listed and admitted by the walk.
+ 	pub(super) fn listed(&self) {
+ 		self.entries.fetch_add(1, Ordering::Relaxed);
+diff --git a/filen-sdk-rs/src/sync_engine/walk/mod.rs b/filen-sdk-rs/src/sync_engine/walk/mod.rs
+index da6f371..3e4ed11 100644
+--- a/filen-sdk-rs/src/sync_engine/walk/mod.rs
++++ b/filen-sdk-rs/src/sync_engine/walk/mod.rs
+@@ -42,7 +42,9 @@ use std::{
+ 	vec,
+ };
+ 
++use super::scan::migration::Witness;
+ use same_file::Handle;
++use std::sync::Arc;
+ 
+ /// How many directory streams the walk keeps open at once. A walk deeper than this reads the
+ /// listing of its outermost open directory into memory and closes it, so the walk's file
+@@ -52,6 +54,7 @@ const MAX_OPEN: usize = 10;
+ /// One entry the walk reached.
+ #[derive(Debug)]
+ pub(super) struct Entry {
++	migration: Option<Arc<Witness>>,
+ 	path: PathBuf,
+ 	/// The type of what the entry leads to: a symlink is classified by its target.
+ 	file_type: FileType,
+@@ -62,6 +65,23 @@ pub(super) struct Entry {
+ }
+ 
+ impl Entry {
++	fn strict(path: PathBuf, depth: usize, witness: &Arc<Witness>) -> Listing {
++		let file = witness
++			.open(&path)
++			.and_then(|f| f.metadata())
++			.map_err(|source| WalkError::Io {
++				path: Some(path.clone()),
++				source,
++			})?;
++		Ok(Self {
++			path,
++			depth,
++			file_type: file.file_type(),
++			followed: false,
++			migration: Some(Arc::clone(witness)),
++		})
++	}
++
+ 	/// The entry at `path`, stat'd through a symlink when `follow` is set.
+ 	fn at(path: PathBuf, depth: usize, follow: bool) -> Result<Self, WalkError> {
+ 		let metadata = if follow {
+@@ -71,6 +91,7 @@ impl Entry {
+ 		};
+ 		match metadata {
+ 			Ok(metadata) => Ok(Self {
++				migration: None,
+ 				path,
+ 				file_type: metadata.file_type(),
+ 				followed: follow,
+@@ -86,6 +107,7 @@ impl Entry {
+ 	/// The entry a directory listed, not yet followed.
+ 	fn listed(entry: &fs::DirEntry, depth: usize) -> Result<Self, WalkError> {
+ 		Ok(Self {
++			migration: None,
+ 			path: entry.path(),
+ 			file_type: entry.file_type().map_err(|source| WalkError::Io {
+ 				path: Some(entry.path()),
+@@ -126,6 +148,9 @@ impl Entry {
+ 	/// created since, lists what it was before. The scan's fast path trusts the size and mtime, so a
+ 	/// stale copy would keep a changed file's old hash.
+ 	pub(super) fn metadata(&self) -> io::Result<fs::Metadata> {
++		if let Some(witness) = &self.migration {
++			return witness.open(&self.path)?.metadata();
++		}
+ 		if self.followed {
+ 			fs::metadata(&self.path)
+ 		} else {
+@@ -207,6 +232,7 @@ struct Unentered {
+ 
+ /// The walk from one start (see the module docs).
+ pub(super) struct Walk {
++	pub(super) migration: Option<Arc<Witness>>,
+ 	/// The start, until the first [`next`](Iterator::next) reads it.
+ 	start: Option<PathBuf>,
+ 	/// The directories the walk is inside, innermost last: the ones it lists from, and the
+@@ -223,6 +249,7 @@ impl Walk {
+ 	pub(super) fn new(start: &Path) -> Self {
+ 		Self {
+ 			start: Some(start.to_owned()),
++			migration: None,
+ 			inside: Vec::new(),
+ 			oldest_open: 0,
+ 			unentered: None,
+@@ -307,6 +334,24 @@ impl Walk {
+ 			}
+ 			self.oldest_open += 1;
+ 		}
++		if let Some(witness) = &self.migration {
++			let result = witness.children(&dir.path);
++			let listings = match result {
++				Ok(paths) => paths
++					.into_iter()
++					.map(|path| Entry::strict(path, dir.depth + 1, witness))
++					.collect(),
++				Err(source) => vec![Err(WalkError::Io {
++					path: Some(dir.path.clone()),
++					source,
++				})],
++			};
++			self.inside.push(Dir {
++				path: dir.path,
++				remaining: Remaining::Read(listings.into_iter()),
++			});
++			return;
++		}
+ 		let remaining = match fs::read_dir(&dir.path) {
+ 			Ok(stream) => Remaining::Open {
+ 				stream: Box::new(stream),
+@@ -333,7 +378,11 @@ impl Iterator for Walk {
+ 
+ 	fn next(&mut self) -> Option<Listing> {
+ 		if let Some(start) = self.start.take() {
+-			return Some(Entry::at(start, 0, false).and_then(|start| self.reach(start)));
++			let root = match &self.migration {
++				Some(witness) => Entry::strict(start, 0, witness),
++				None => Entry::at(start, 0, false),
++			};
++			return Some(root.and_then(|start| self.reach(start)));
+ 		}
+ 		if let Err(err) = self.enter() {
+ 			return Some(Err(err));
 diff --git a/filen-types/Cargo.toml b/filen-types/Cargo.toml
 index 8a92427..517b88b 100644
 --- a/filen-types/Cargo.toml

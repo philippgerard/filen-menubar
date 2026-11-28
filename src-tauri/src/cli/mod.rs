@@ -47,7 +47,9 @@ pub use process::{ProcessHandle, ProcessRunner, TokioProcessRunner};
 use crate::activity::ActivityHistory;
 use crate::config::Config;
 use crate::error::CliError;
-use crate::state::{AppState, CurrentTransfer, StorageInfo, SyncState, TransferDirection};
+use crate::state::{
+    AppState, CurrentTransfer, MigrationHoldReason, StorageInfo, SyncState, TransferDirection,
+};
 use network::is_network_error;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -425,6 +427,42 @@ struct CliLifecycle {
     supervisor: Option<JoinHandle<()>>,
 }
 
+#[derive(Default)]
+struct MigrationReport {
+    prepared: AtomicBool,
+    held: std::sync::OnceLock<MigrationHoldReason>,
+}
+
+impl MigrationReport {
+    fn record(&self, line: &str) {
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "event")]
+        enum Event {
+            #[serde(rename = "classicMigrationPrepared")]
+            Prepared,
+            #[serde(rename = "classicMigrationHeld")]
+            Held { reason: MigrationHoldReason },
+        }
+        match serde_json::from_str::<Event>(line) {
+            Ok(Event::Prepared) => self.prepared.store(true, Ordering::Relaxed),
+            Ok(Event::Held { reason }) => {
+                let _ = self.held.set(reason);
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn final_state(&self, exited_successfully: bool) -> SyncState {
+        if let Some(reason) = self.held.get() {
+            SyncState::MigrationHeld(*reason)
+        } else if exited_successfully && self.prepared.load(Ordering::Relaxed) {
+            SyncState::MigrationPrepared
+        } else {
+            SyncState::MigrationHeld(MigrationHoldReason::Unknown)
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ProcessGeneration {
     state: AppState,
@@ -433,6 +471,7 @@ struct ProcessGeneration {
     running: Arc<AtomicBool>,
     number: u64,
     rust_beta: bool,
+    migration: Option<Arc<MigrationReport>>,
     terminal_failure: Arc<std::sync::OnceLock<SyncState>>,
 }
 
@@ -546,18 +585,17 @@ impl CliManager {
         self.check_cli_once().await
     }
 
-    fn sync_command(
-        &self,
-        sync_pairs_path: &std::path::Path,
-        require_existing_pair: bool,
-    ) -> Command {
+    fn sync_command(&self, sync_pairs_path: &std::path::Path, config: &Config) -> Command {
         let mut cmd = Command::new(self.runtime.command());
         self.runtime.configure_command(&mut cmd);
         cmd.args(self.runtime.common_args());
         if self.runtime.is_rust_beta() {
             cmd.args(["--no-input", "--json", "sync"]);
-            if require_existing_pair {
+            if config.rust_use_main_pair {
                 cmd.arg("--require-existing-pair");
+            }
+            if config.rust_migrate_classic_pair {
+                cmd.arg("--migrate-classic-pair");
             }
             cmd.arg(sync_pairs_path);
         } else {
@@ -601,6 +639,29 @@ impl CliManager {
             return Ok(());
         }
 
+        if self.runtime.is_rust_beta() != (config.backend == crate::config::CliBackend::Rust) {
+            return Err(CliError::SyncPairs(
+                "Selected backend does not match the CLI runtime".into(),
+            ));
+        }
+        // Both settings files share a lock. A Rust main-pair process requires
+        // exclusive access, also when resumed later as an ordinary watcher.
+        // Other writers can continue using separate folders concurrently.
+        let lock_path = Config::config_path()
+            .map_err(|e| CliError::SyncPairs(e.to_string()))?
+            .with_file_name("sync-writer.lock");
+        let writer_lock = match Self::lock_writer(
+            &lock_path,
+            self.runtime.is_rust_beta() && config.rust_use_main_pair,
+        ) {
+            Err(error @ CliError::WriterBusy) => {
+                self.state
+                    .set_sync_state(error.start_failure_state(config.rust_migrate_classic_pair))
+                    .await;
+                return Err(error);
+            }
+            result => result?,
+        };
         // Generate syncPairs.json with ignore patterns
         let sync_pairs_path = config.write_sync_pairs().map_err(|e| {
             log::error!("Failed to write sync pairs: {}", e);
@@ -612,7 +673,7 @@ impl CliManager {
             log::info!("Sync start was cancelled before process launch");
             return Ok(());
         }
-        self.start_sync_locked(config, &sync_pairs_path, &mut lifecycle)
+        self.start_sync_locked(config, &sync_pairs_path, &mut lifecycle, Some(writer_lock))
             .await
     }
 
@@ -642,8 +703,51 @@ impl CliManager {
         if !self.permit_is_current(permit) {
             return Ok(());
         }
-        self.start_sync_locked(config, sync_pairs_path, &mut lifecycle)
+        self.start_sync_locked(config, sync_pairs_path, &mut lifecycle, None)
             .await
+    }
+
+    fn lock_writer(path: &std::path::Path, exclusive: bool) -> Result<std::fs::File, CliError> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let lock = options.open(path)?;
+        if !lock.metadata()?.is_file() {
+            return Err(std::io::Error::other("Expected a regular sync writer lock file").into());
+        }
+        let result = if exclusive {
+            lock.try_lock()
+        } else {
+            lock.try_lock_shared()
+        };
+        match result {
+            Ok(()) => Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => Err(CliError::WriterBusy),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    #[cfg(unix)]
+    fn inherit_writer_lock(cmd: &mut Command, lock: &std::fs::File) {
+        use std::os::fd::AsRawFd;
+        let fd = lock.as_raw_fd();
+        // Keep the same flock in the child if the app is killed. Clear
+        // close-on-exec only in that child. fcntl is async-signal-safe,
+        // and the parent keeps the file alive through spawn and wait.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
 
     async fn start_sync_locked(
@@ -651,6 +755,7 @@ impl CliManager {
         config: &Config,
         sync_pairs_path: &std::path::Path,
         lifecycle: &mut CliLifecycle,
+        writer_lock: Option<std::fs::File>,
     ) -> Result<(), CliError> {
         let (local, remote) = config
             .sync_paths()
@@ -667,7 +772,11 @@ impl CliManager {
         // Don't pass credentials - CLI will use its stored session.
         log::info!("Using Filen CLI at: {}", self.runtime.command().display());
 
-        let mut cmd = self.sync_command(sync_pairs_path, config.rust_use_main_pair);
+        let mut cmd = self.sync_command(sync_pairs_path, config);
+        #[cfg(unix)]
+        if let Some(lock) = &writer_lock {
+            Self::inherit_writer_lock(&mut cmd, lock);
+        }
         let mut child = cmd.spawn()?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -676,7 +785,13 @@ impl CliManager {
         // before permit validation lets a completed pause be overwritten by a
         // stale restart. The lifecycle lock and successful spawn make this the
         // authoritative transition. Explicit starts already set the same state.
-        self.state.set_sync_state(SyncState::Scanning).await;
+        self.state
+            .set_sync_state(if config.rust_migrate_classic_pair {
+                SyncState::PreparingMigration
+            } else {
+                SyncState::Scanning
+            })
+            .await;
 
         lifecycle.next_generation = lifecycle.next_generation.wrapping_add(1).max(1);
         let generation = lifecycle.next_generation;
@@ -692,6 +807,7 @@ impl CliManager {
             running: self.running.clone(),
             number: generation,
             rust_beta: self.runtime.is_rust_beta(),
+            migration: config.rust_migrate_classic_pair.then(Arc::default),
             terminal_failure: Arc::default(),
         };
         lifecycle.supervisor = Some(tokio::spawn(Self::supervise_process(
@@ -700,6 +816,7 @@ impl CliManager {
             stderr,
             process_generation,
             stop_rx,
+            writer_lock,
         )));
 
         Ok(())
@@ -746,6 +863,7 @@ impl CliManager {
         stderr: Option<tokio::process::ChildStderr>,
         generation: ProcessGeneration,
         mut stop_rx: oneshot::Receiver<()>,
+        _writer_lock: Option<std::fs::File>,
     ) {
         let stdout_monitor =
             stdout.map(|stdout| tokio::spawn(Self::monitor_stdout(stdout, generation.clone())));
@@ -774,9 +892,10 @@ impl CliManager {
             log::info!("CLI process stopped intentionally");
             return;
         };
+        let successful_exit = exit.as_ref().is_ok_and(|s| s.success());
         let usage_error = match exit {
             Ok(status) => {
-                log::warn!("CLI process exited unexpectedly: {status}");
+                log::info!("CLI process exited: {status}");
                 generation.rust_beta && status.code() == Some(2)
             }
             Err(error) => {
@@ -786,7 +905,9 @@ impl CliManager {
         };
         // Read the final reason after both pipes have drained. stdout and
         // stderr may arrive in either order even when the child wrote in order.
-        let final_state = if let Some(reason) = generation.terminal_failure.get() {
+        let final_state = if let Some(migration) = &generation.migration {
+            migration.final_state(successful_exit)
+        } else if let Some(reason) = generation.terminal_failure.get() {
             *reason
         } else if usage_error {
             SyncState::AttentionRequired
@@ -893,6 +1014,16 @@ impl CliManager {
                 framer.push_chunk(&chunk[..bytes_read])
             };
             for record in records {
+                if let Some(migration) = &generation.migration {
+                    if let Some(line) = record {
+                        if rust_events.is_some() {
+                            migration.record(&line);
+                        } else {
+                            log::warn!("Migration CLI stderr: {line}");
+                        }
+                    }
+                    continue;
+                }
                 if let Some(events) = &mut rust_events {
                     let state = generation.is_active().then_some(&generation.state);
                     events
@@ -1117,6 +1248,37 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn writer_lock_refuses_a_dangling_link_without_creating_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("sync-file");
+        let lock = dir.path().join("writer.lock");
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        assert!(CliManager::lock_writer(&lock, true).is_err());
+        assert!(!target.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn orphaned_cli_keeps_writer_lock_until_its_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let lock = CliManager::lock_writer(&path, true).unwrap();
+        let mut command = tokio::process::Command::new("/bin/sleep");
+        command.arg("10").kill_on_drop(true);
+        CliManager::inherit_writer_lock(&mut command, &lock);
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        drop(lock); // Simulate a host exit while its CLI is still alive.
+        assert!(matches!(
+            CliManager::lock_writer(&path, false),
+            Err(crate::error::CliError::WriterBusy)
+        ));
+        child.kill().await.unwrap();
+        assert!(CliManager::lock_writer(&path, false).is_ok());
+    }
+
+    #[cfg(unix)]
     async fn wait_for_process_exit(pid: i32) {
         for _ in 0..100 {
             if !process_is_alive(pid) {
@@ -1201,7 +1363,7 @@ mod tests {
 [ "$1" = "--skip-update" ] && [ "$2" = "--no-log-file" ] && [ "$3" = "--config-dir" ] || exit 41
 cd "$4" || exit 42
 shift 4
-if [ "$1" = "--version" ]; then echo 'Filen CLI 0.3.1-menubar.3'; exit 0; fi
+if [ "$1" = "--version" ]; then echo 'Filen CLI 0.3.1-menubar.4'; exit 0; fi
 [ "$#" = 4 ] && [ "$1" = "--no-input" ] && [ "$2" = "--json" ] && [ "$3" = "sync" ] && [ -f "$4" ] || exit 43
 trap 'echo "{\"event\":\"uploaded\",\"path\":\"late\"}"; echo "{\"event\":\"interrupted\"}"; echo stopped > stopped; exit 0' INT
 echo '{"event":"pass_started"}'
@@ -1374,7 +1536,13 @@ while :; do sleep 1; done
         let manager = CliManager::new(AppState::new(), runtime);
         let pair = Path::new("/config/syncPairs.json");
         for main in [true, false] {
-            let command = manager.sync_command(pair, main);
+            let command = manager.sync_command(
+                pair,
+                &Config {
+                    rust_use_main_pair: main,
+                    ..Config::default()
+                },
+            );
             assert_eq!(
                 command
                     .as_std()
@@ -1395,7 +1563,7 @@ while :; do sleep 1; done
             PathBuf::from("/tmp/Filen CLI Data"),
         );
         let manager = CliManager::new(AppState::new(), runtime);
-        let command = manager.sync_command(Path::new("/tmp/sync pairs.json"), false);
+        let command = manager.sync_command(Path::new("/tmp/sync pairs.json"), &Config::default());
         let args = command
             .as_std()
             .get_args()

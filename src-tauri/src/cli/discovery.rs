@@ -146,7 +146,7 @@ mod tests {
         let runtime = FilenCliRuntime::rust_beta(PathBuf::from("/tmp/filen-cli"), data.clone());
         assert_eq!(
             runtime.expected_version_output(),
-            "Filen CLI 0.3.1-menubar.3"
+            "Filen CLI 0.3.1-menubar.4"
         );
         assert_eq!(
             runtime.common_args(),

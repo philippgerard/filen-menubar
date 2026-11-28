@@ -2,6 +2,8 @@ _version: 1
 
 # Menu items
 menu:
+  prepare_migration: "Start migration preparation"
+  migration_prepared_hint: "Turn off rustMigrateClassicPair in Settings and restart to enable sync."
   reinstall_backend: "Reinstall Filen Menubar to restore the bundled backend"
   review_sync: "Review the pair in the Rust CLI"
   status: "Status: %{status}"
@@ -27,6 +29,10 @@ menu:
 
 # Sync states
 status:
+  migration_paused: "Migration paused"
+  preparing_migration: "Checking Classic migration"
+  migration_prepared: "Migration prepared · Sync paused"
+  migration_held: "Migration needs attention"
   attention_required: "Sync needs attention"
   starting: "Starting"
   not_logged_in: "Not Logged In"
@@ -45,7 +51,18 @@ tooltip:
   syncing_file: "Filen - Syncing 1 file"
   status: "Filen - %{status}"
 
+migration:
+  existing_baseline: "An existing Rust baseline needs review with a guarded dry run."
+  busy: "Pause the other sync process, then retry."
+  account: "Check the Classic session and the account saved in the Rust profile."
+  rules: "Review the ignore rules in Settings and .filenignore."
+  pair: "Check the configured roots and sync mode."
+  verification: "Compare the local and remote trees and resolve differences before retrying."
+  publication: "Check the Rust profile and available disk space."
+  unknown: "Enable file logging in Settings and retry to see the CLI diagnostic."
+
 config:
+  migration_selection: "rustMigrateClassicPair requires backend rust and rustUseMainPair true, with rustPair omitted."
   missing: "Set rustPair for a dedicated pair or rustUseMainPair for your main pair."
   local: "Specify an existing local sync folder using an absolute path without parent-directory components."
   remote: "Use an absolute Filen path without traversal components. Only the main pair can use the drive root."

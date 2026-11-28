@@ -4,6 +4,37 @@ use std::fmt;
 use std::sync::Arc;
 use tokio::sync::{watch, RwLock};
 
+/// Path-free reasons reported by the one-shot CLI. Unrecognized failures hold sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MigrationHoldReason {
+    ExistingBaseline,
+    Busy,
+    Account,
+    Rules,
+    Pair,
+    Verification,
+    Publication,
+    #[serde(other)]
+    Unknown,
+}
+
+impl MigrationHoldReason {
+    pub fn hint(self) -> String {
+        match self {
+            Self::ExistingBaseline => rust_i18n::t!("migration.existing_baseline"),
+            Self::Busy => rust_i18n::t!("migration.busy"),
+            Self::Account => rust_i18n::t!("migration.account"),
+            Self::Rules => rust_i18n::t!("migration.rules"),
+            Self::Pair => rust_i18n::t!("migration.pair"),
+            Self::Verification => rust_i18n::t!("migration.verification"),
+            Self::Publication => rust_i18n::t!("migration.publication"),
+            Self::Unknown => rust_i18n::t!("migration.unknown"),
+        }
+        .into_owned()
+    }
+}
+
 /// Represents the current sync state
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SyncState {
@@ -20,6 +51,11 @@ pub enum SyncState {
     Syncing,
     /// Sync paused
     Paused,
+    /// One-shot Classic migration controls are available before a Rust login exists.
+    MigrationPaused,
+    PreparingMigration,
+    MigrationPrepared,
+    MigrationHeld(MigrationHoldReason),
     /// A pass left changes that require manual review
     AttentionRequired,
     /// Error occurred during sync
@@ -68,6 +104,8 @@ impl SyncState {
         match self {
             // Starting can go to scanning (normal start), not logged in, or CLI not found
             SyncState::Starting => &[
+                SyncState::PreparingMigration,
+                SyncState::MigrationPaused,
                 SyncState::Scanning,
                 SyncState::Syncing,
                 SyncState::Synced,
@@ -107,6 +145,21 @@ impl SyncState {
                 SyncState::Scanning,
                 SyncState::Syncing,
                 SyncState::NotLoggedIn,
+            ],
+            SyncState::MigrationPaused
+            | SyncState::MigrationPrepared
+            | SyncState::MigrationHeld(_) => &[SyncState::PreparingMigration],
+            SyncState::PreparingMigration => &[
+                SyncState::MigrationPaused,
+                SyncState::MigrationPrepared,
+                SyncState::MigrationHeld(MigrationHoldReason::ExistingBaseline),
+                SyncState::MigrationHeld(MigrationHoldReason::Busy),
+                SyncState::MigrationHeld(MigrationHoldReason::Account),
+                SyncState::MigrationHeld(MigrationHoldReason::Rules),
+                SyncState::MigrationHeld(MigrationHoldReason::Pair),
+                SyncState::MigrationHeld(MigrationHoldReason::Verification),
+                SyncState::MigrationHeld(MigrationHoldReason::Publication),
+                SyncState::MigrationHeld(MigrationHoldReason::Unknown),
             ],
             // Error can retry, be paused, or logout
             SyncState::Error => &[
@@ -158,6 +211,11 @@ impl SyncState {
         }
     }
 
+    /// Preparation is a one-shot operation, separate from the sync watcher.
+    pub fn can_prepare_migration(self) -> bool {
+        matches!(self, Self::MigrationPaused | Self::MigrationHeld(_))
+    }
+
     /// Get the display text for the status menu item
     pub fn status_text(&self) -> String {
         match self {
@@ -167,6 +225,12 @@ impl SyncState {
             SyncState::Scanning => rust_i18n::t!("status.scanning").to_string(),
             SyncState::Syncing => rust_i18n::t!("status.syncing").to_string(),
             SyncState::Paused => rust_i18n::t!("status.paused").to_string(),
+            SyncState::MigrationPaused => rust_i18n::t!("status.migration_paused").to_string(),
+            SyncState::PreparingMigration => {
+                rust_i18n::t!("status.preparing_migration").to_string()
+            }
+            SyncState::MigrationPrepared => rust_i18n::t!("status.migration_prepared").to_string(),
+            SyncState::MigrationHeld(_) => rust_i18n::t!("status.migration_held").to_string(),
             SyncState::AttentionRequired => rust_i18n::t!("status.attention_required").to_string(),
             SyncState::Error => rust_i18n::t!("status.error").to_string(),
             SyncState::CliNotFound => rust_i18n::t!("status.cli_not_found").to_string(),
@@ -181,10 +245,12 @@ impl SyncState {
             SyncState::Starting => "idle",
             SyncState::NotLoggedIn => "idle",
             SyncState::Synced => "idle",
-            SyncState::Scanning => "syncing",
+            SyncState::Scanning | SyncState::PreparingMigration => "syncing",
             SyncState::Syncing => "syncing",
-            SyncState::Paused => "idle",
-            SyncState::AttentionRequired | SyncState::Error => "error",
+            SyncState::Paused | SyncState::MigrationPaused | SyncState::MigrationPrepared => "idle",
+            SyncState::MigrationHeld(_) | SyncState::AttentionRequired | SyncState::Error => {
+                "error"
+            }
             SyncState::CliNotFound => "error",
             SyncState::Offline => "idle",
         }
@@ -193,7 +259,10 @@ impl SyncState {
     /// Check if this state represents an active sync operation
     #[allow(dead_code)]
     pub fn is_active(&self) -> bool {
-        matches!(self, SyncState::Scanning | SyncState::Syncing)
+        matches!(
+            self,
+            SyncState::Scanning | SyncState::Syncing | SyncState::PreparingMigration
+        )
     }
 
     /// Check if this state represents an error condition
@@ -201,7 +270,8 @@ impl SyncState {
     pub fn is_error(&self) -> bool {
         matches!(
             self,
-            SyncState::AttentionRequired
+            SyncState::MigrationHeld(_)
+                | SyncState::AttentionRequired
                 | SyncState::Error
                 | SyncState::CliNotFound
                 | SyncState::Offline

@@ -16,5 +16,8 @@ mkdir "$scratch/source" "$scratch/cargo"
 tar -xzf "$RUNNER_TEMP/${archive##*/}" --strip-components=1 -C "$scratch/source"
 export RUSTUP_HOME="$cache/rustup" CARGO_HOME="$scratch/cargo"
 export PATH="$cache/cargo/bin:$PATH"
+(cd "$scratch/source" && bash rebuild-source.sh --test-migration)
+# The native test binary and the optimized distribution build have separate Cargo profiles.
+rm -rf -- "$scratch/source/filen-rs/target/debug"
 (cd "$scratch/source" && bash rebuild-source.sh)
 rm -rf -- "$cache"

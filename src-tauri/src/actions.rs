@@ -103,8 +103,9 @@ async fn start_authenticated_sync(ctx: &ActionContext<'_>) {
 
     if let Err(error) = ctx.cli_manager.start_sync(ctx.config).await {
         log::error!("Failed to start sync: {error}");
-        ctx.app_state.set_sync_state(SyncState::Error).await;
-        ctx.tray.update_status(&SyncState::Error.status_text());
+        let state = error.start_failure_state(ctx.config.rust_migrate_classic_pair);
+        ctx.app_state.set_sync_state(state).await;
+        ctx.tray.update_status(&state.status_text());
     }
 }
 
@@ -176,12 +177,33 @@ fn open_activity_window(app_handle: &tauri::AppHandle) -> Result<(), Box<dyn std
 /// Handle pause/resume action - pause syncing when active, resume when paused
 pub async fn toggle_pause(ctx: &ActionContext<'_>) {
     let current = ctx.app_state.get_sync_state().await;
+    if ctx.config.rust_migrate_classic_pair {
+        if current == SyncState::PreparingMigration {
+            ctx.cli_manager.stop_sync().await;
+            ctx.app_state
+                .set_sync_state(SyncState::MigrationPaused)
+                .await;
+        } else if current.can_prepare_migration() {
+            ctx.app_state
+                .set_sync_state(SyncState::PreparingMigration)
+                .await;
+            if let Err(error) = ctx.cli_manager.start_sync(ctx.config).await {
+                log::error!("Failed to start migration preparation: {error}");
+                ctx.app_state
+                    .set_sync_state(error.start_failure_state(true))
+                    .await;
+            }
+        }
+        return;
+    }
     if current == SyncState::Paused {
         log::info!("Resume requested");
         ctx.app_state.set_sync_state(SyncState::Scanning).await;
         if let Err(e) = ctx.cli_manager.start_sync(ctx.config).await {
             log::error!("Failed to resume sync: {}", e);
-            ctx.app_state.set_sync_state(SyncState::Error).await;
+            ctx.app_state
+                .set_sync_state(e.start_failure_state(false))
+                .await;
         }
     } else {
         log::info!("Pause requested");

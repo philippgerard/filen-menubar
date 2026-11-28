@@ -141,39 +141,69 @@ Menubar watches one local folder and one remote folder, including their subfolde
 With the Filen drive root (`/`) as your configured `remotePath`, Rust covers the
 whole drive according to your sync mode and ignore rules.
 
-**Switching from Classic for the first time?** Classic v3 and Rust keep different
-sync histories. A file present on only one side could be new or it could have
-been deleted on the other side. Menubar therefore resumes a main pair only after
-Rust has completed a sync for the same local path, remote folder, account and
-sync mode. The baseline lives in `rust-cli-main/sync-engine.db` beside the
-Menubar configuration. Menubar does not yet automate this migration. A temporary
-preview or a successful sync of a different test folder cannot establish the
-baseline for your main folder.
+**Switching an existing Classic pair for the first time.** Menubar can build Rust’s
+sync history automatically when both sides agree. This works for the main folder,
+including the whole drive. A file present on only one side might be new or might
+have been deleted on the other side. Preparation stops in either case.
 
-**If your main pair already has that baseline**, pause the Classic writer and
-keep a recovery copy before switching. In **Settings...**, preserve your existing
-`localPath`, `remotePath`, `syncMode` and ignore settings, omit `rustPair`, and
-merge these fields into the configuration.
+1. Let Classic finish syncing. Use the same migration-capable Menubar build
+   throughout the switch. Quit other Filen clients that write to the pair and
+   pause edits on other devices until the handoff is complete. Keep a recovery
+   copy of important files.
+2. Open **Settings...**. Keep your existing `localPath`, `remotePath`, `syncMode`,
+   `ignore` and `excludeDotFiles`. Omit `rustPair`. Merge these fields into your
+   settings, then quit and relaunch Menubar.
 
-```json
-{
-  "backend": "rust",
-  "rustUseMainPair": true
-}
+   ```json
+   {
+     "backend": "rust",
+     "rustUseMainPair": true,
+     "rustMigrateClassicPair": true
+   }
+   ```
+
+3. The tray shows **Checking Classic migration**. If `autoStart` is false,
+   choose **Start migration preparation**. Menubar reuses your Classic login,
+   verifies the account and pair, and compares the files covered by your rules.
+   For older uploads without a stored content hash, the helper streams the
+   remote file and compares its contents. On a large drive this can take time
+   and use substantial download bandwidth.
+   Preparation leaves both folders intact. It can write the Rust session to
+   your OS keyring and a new sync database in the private `rust-cli-main` profile.
+4. **Migration prepared · Sync paused** means the baseline is ready. Set
+   `rustMigrateClassicPair` to `false` in **Settings...** and relaunch to enable
+   ordinary sync. At the first start Menubar checks that the local folder and
+   the prepared ignore rules still match. If `autoStart` is false, choose
+   **Resume Syncing** when ready. From this point, Rust can transfer and delete
+   files according to your sync mode.
+
+**Migration needs attention** means Menubar held the handoff. Keep sync paused
+and review the reason in the tray. For example, the effective rules in the local
+root’s `.filenignore` must match the configured rules in order, with `.*` and
+`!/.filenignore` first when `excludeDotFiles` is enabled. Resolve differences
+deliberately and retry preparation. Preserve existing Rust databases and recovery
+files when investigating a hold.
+
+**Already running your main pair on Rust?** Keep `"backend": "rust"` and
+`"rustUseMainPair": true` with the migration flag omitted or false. The guarded
+watcher checks the completed baseline for the canonical local path, account,
+remote folder and sync mode. The profile is `rust-cli-main` beside your Menubar
+settings. To inspect changes before starting the watcher, quit Menubar and use
+the bundled helper. On macOS with the app in Applications, run
+
+```sh
+profile="$HOME/Library/Application Support/filen-menubar/rust-cli-main"
+"/Applications/Filen Menubar.app/Contents/Helpers/filen-cli-rs" \
+  --skip-update --config-dir "$profile" --no-input --json \
+  sync --require-existing-pair --dry-run "$profile/syncPairs.json"
 ```
 
-Keep both sync engines stopped while checking the final plan.
-For CLI commands, the bundled Rust executable is
-`Filen Menubar.app/Contents/Helpers/filen-cli-rs` inside the macOS installation
-or `/usr/lib/Filen Menubar/filen-cli/filen-cli-rs` on Linux.
-To reuse an existing Classic login, invoke this helper once with
-`--skip-update --config-dir "<rust-cli-main>" --no-input --yes --import-classic-login`.
-It saves the session in the OS keyring. With the completed baseline and pair file
-in place, check the plan with
-`--skip-update --config-dir "<rust-cli-main>" --no-input --json sync --require-existing-pair --dry-run "<rust-cli-main>/syncPairs.json"`.
-The guarded command requires existing roots and leaves the local ignore file intact.
-After reviewing the plan, relaunch Menubar with Rust selected. The watcher verifies
-the pair and checks the configured ignore rules in the local `.filenignore` on every start.
+On Linux use `/usr/lib/Filen Menubar/filen-cli/filen-cli-rs` and set the profile
+to `${XDG_CONFIG_HOME:-$HOME/.config}/filen-menubar/rust-cli-main`.
+If you already prepared the baseline manually and still need to import your Classic
+login, the same helper accepts `--skip-update --config-dir "$profile" --no-input
+--yes --import-classic-login`. It verifies the session and saves it in the
+profile’s OS keyring entry.
 
 A dedicated launcher can set `FILEN_MENUBAR_CONFIG_NAME=rust-main` to use
 `config.rust-main.json` for this pair. Set `autoStart` to true in that file
@@ -466,7 +496,8 @@ Configuration is stored in a JSON file:
 |--------|-------------|---------|
 | `backend` | Selected CLI, `classic` or `rust`. See [Rust setup](#optional-rust-cli-beta). | `classic` |
 | `rustPair` | Local and remote paths for a separate Rust pair | Unset |
-| `rustUseMainPair` | Watch the configured main paths using a completed Rust baseline | `false` |
+| `rustUseMainPair` | Use the configured main paths for Rust | `false` |
+| `rustMigrateClassicPair` | Prepare a verified baseline for the main pair and pause before syncing | `false` |
 | `localPath` | Local folder to sync | `~/Filen` |
 | `remotePath` | Remote Filen path | `/` |
 | `syncMode` | Sync direction: `twoWay`, `localToCloud`, `cloudToLocal`, `localBackup`, or `cloudBackup` | `twoWay` |

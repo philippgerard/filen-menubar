@@ -4,7 +4,7 @@
 use filen_menubar_lib::{
     cli::{bundled_cli_version_output, CliManager, FilenCliRuntime},
     config::{CliBackend, Config, RustPair},
-    state::{AppState, StateSnapshot, SyncState},
+    state::{AppState, MigrationHoldReason, StateSnapshot, SyncState},
 };
 use serde_json::{json, Value};
 use std::{
@@ -172,7 +172,7 @@ set -eu
 [ "$1" = --skip-update ] && [ "$2" = --no-log-file ] && [ "$3" = --config-dir ] && [ "$4" -ef . ] || exit 10
 [ "${FILEN_EMAIL-unset}" = unset ] && [ "${FILEN_PASSWORD-unset}" = unset ] && [ "$FILEN_CLI_TESTING_DISABLE_AUTODETECTED_AUTH_CONFIG" = 1 ] || exit 11
 shift 4
-if [ "$1" = --version ]; then echo 'Filen CLI 0.3.1-menubar.3'; exit; fi
+if [ "$1" = --version ]; then echo 'Filen CLI 0.3.1-menubar.4'; exit; fi
 [ "$#" = 4 ] && [ "$1" = --no-input ] && [ "$2" = --json ] && [ "$3" = sync ] && [ "$4" -ef syncPairs.json ] || exit 12
 held=1
 [ ! -f clean-pass ] || held=0
@@ -211,7 +211,7 @@ exec sleep 30
     assert!(main.write_sync_pairs().is_err());
     main.rust_pair = None;
     main.save().unwrap();
-    let main = Config::load().unwrap();
+    let mut main = Config::load().unwrap();
     let main_dir = main.selected_rust_data_dir().unwrap();
     assert_eq!(main_dir, rust_dir.with_file_name("rust-cli-main"));
     for internal in [
@@ -283,7 +283,80 @@ exec sleep 30
     assert!(classic.is_cli_available().await);
     classic.start_sync(&rollback).await.unwrap();
     wait_for_state(&mut changes, SyncState::Synced).await;
+    let migration_exe = home.join("migration-helper");
+    install_fake(
+        &migration_exe,
+        r#"#!/bin/sh
+set -eu
+[ "$1" = --skip-update ] && [ "$2" = --no-log-file ] && [ "$3" = --config-dir ] && [ "$4" -ef . ] || exit 31
+shift 4
+[ "$#" = 6 ] && [ "$1" = --no-input ] && [ "$2" = --json ] && [ "$3" = sync ] && [ "$4" = --require-existing-pair ] && [ "$5" = --migrate-classic-pair ] && [ "$6" -ef syncPairs.json ] || exit 32
+echo launched >> runs
+case "$(cat outcome)" in
+    hold) echo '{"event":"classicMigrationHeld","reason":"verification"}'; exit 1 ;;
+    missing) echo '{"event":"pass_completed"}'; exit 0 ;;
+    bad-exit) echo '{"event":"classicMigrationPrepared"}'; exit 1 ;;
+    slow) exec sleep 30 ;;
+    success) echo '{"event":"classicMigrationPrepared"}' ;;
+    *) exit 33 ;;
+esac
+"#,
+    );
+    let migration_state = AppState::new();
+    let mut migration_changes = migration_state.subscribe();
+    let migration = CliManager::new(
+        migration_state.clone(),
+        FilenCliRuntime::rust_beta(migration_exe, main_dir.clone()),
+    );
+    main.rust_migrate_classic_pair = true;
+    fs::write(
+        main_dir.join("syncPairs.json"),
+        b"untouched while Classic is active",
+    )
+    .unwrap();
+    assert!(matches!(
+        migration.start_sync(&main).await,
+        Err(filen_menubar_lib::error::CliError::WriterBusy)
+    ));
+    assert_eq!(
+        fs::read(main_dir.join("syncPairs.json")).unwrap(),
+        b"untouched while Classic is active"
+    );
+    assert!(!main_dir.join("runs").exists());
     classic.stop_sync().await;
+    let linked = classic_local.join("keep.txt");
+    fs::remove_file(main_dir.join("syncPairs.json")).unwrap();
+    std::os::unix::fs::symlink(&linked, main_dir.join("syncPairs.json")).unwrap();
+    fs::write(main_dir.join("outcome"), "slow").unwrap();
+    migration.start_sync(&main).await.unwrap();
+    assert_eq!(fs::read_to_string(&linked).unwrap(), "local contents");
+    assert!(matches!(
+        classic.start_sync(&rollback).await,
+        Err(filen_menubar_lib::error::CliError::WriterBusy)
+    ));
+    migration.stop_sync().await;
+    for (outcome, expected) in [
+        (
+            "hold",
+            SyncState::MigrationHeld(MigrationHoldReason::Verification),
+        ),
+        (
+            "missing",
+            SyncState::MigrationHeld(MigrationHoldReason::Unknown),
+        ),
+        (
+            "bad-exit",
+            SyncState::MigrationHeld(MigrationHoldReason::Unknown),
+        ),
+        ("success", SyncState::MigrationPrepared),
+    ] {
+        fs::write(main_dir.join("outcome"), outcome).unwrap();
+        migration.start_sync(&main).await.unwrap();
+        wait_for_state(&mut migration_changes, expected).await;
+        assert!(!migration.is_running().await);
+        assert!(migration_state.get_last_synced().await.is_none());
+    }
+    migration.stop_sync().await;
     assert_eq!(
         fs::read_to_string(classic_data.join("last-pair-path")).unwrap(),
         classic_pairs.to_str().unwrap()

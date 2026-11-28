@@ -152,6 +152,9 @@ pub struct Config {
     /// With the Rust backend, watch the configured main pair in its own state directory.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rust_use_main_pair: bool,
+    /// Prepare the Classic main pair for Rust. This never starts a watcher.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rust_migrate_classic_pair: bool,
     /// Local path to sync
     pub local_path: PathBuf,
     /// Remote path on Filen (usually "/")
@@ -211,6 +214,7 @@ impl Default for Config {
             backend: CliBackend::Classic,
             rust_pair: None,
             rust_use_main_pair: false,
+            rust_migrate_classic_pair: false,
             local_path,
             remote_path: "/".to_string(),
             sync_mode: SyncMode::default(),
@@ -255,6 +259,7 @@ impl Config {
         if main_launch || path.exists() {
             let contents = std::fs::read_to_string(&path)?;
             let config: Config = serde_json::from_str(&contents)?;
+            config.validate_migration_selection()?;
             if main_launch
                 && (config.backend != CliBackend::Rust
                     || !config.rust_use_main_pair
@@ -300,7 +305,21 @@ impl Config {
         }
     }
 
+    fn validate_migration_selection(&self) -> Result<(), ConfigError> {
+        if self.rust_migrate_classic_pair
+            && (self.backend != CliBackend::Rust
+                || !self.rust_use_main_pair
+                || self.rust_pair.is_some())
+        {
+            return Err(ConfigError::InvalidRustPair(
+                rust_i18n::t!("config.migration_selection").to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn sync_paths(&self) -> Result<(&Path, &str), ConfigError> {
+        self.validate_migration_selection()?;
         match self.backend {
             CliBackend::Classic => Ok((&self.local_path, &self.remote_path)),
             CliBackend::Rust if self.rust_use_main_pair => {
@@ -363,6 +382,7 @@ impl Config {
             }
         }
         let protected = [
+            Some(self.selected_rust_data_dir()?),
             dirs::config_dir().map(|p| p.join("filen-menubar")),
             dirs::data_local_dir().map(|p| p.join("filen-menubar")),
             dirs::config_dir().map(|p| p.join("filen-cli")),
@@ -425,7 +445,17 @@ impl Config {
         }
 
         let contents = serde_json::to_string_pretty(&pairs)?;
-        std::fs::write(path, contents)?;
+        if self.backend == CliBackend::Rust {
+            // Replace an old pair file atomically. Following an old symlink or
+            // truncating a hard link could otherwise change a synchronized file.
+            use std::io::Write;
+            let mut temp =
+                tempfile::NamedTempFile::new_in(path.parent().ok_or(ConfigError::NoConfigDir)?)?;
+            temp.write_all(contents.as_bytes())?;
+            temp.persist(path).map_err(|err| err.error)?;
+        } else {
+            std::fs::write(path, contents)?;
+        }
         Ok(())
     }
 }
@@ -488,8 +518,31 @@ mod tests {
             r#"{"localPath":"/classic","remotePath":"/","syncMode":"twoWay","autoStart":true}"#;
         let classic = serde_json::from_str::<Config>(json).unwrap();
         assert_eq!(classic.backend, CliBackend::Classic);
+        assert!(!classic.rust_migrate_classic_pair);
         assert_eq!(classic.sync_paths().unwrap(), (Path::new("/classic"), "/"));
         assert!(serde_json::from_value::<CliBackend>("typo".into()).is_err());
+    }
+
+    #[test]
+    fn migration_requires_explicit_rust_main_configuration_even_for_classic() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("must-remain-missing");
+        let mut config = Config {
+            rust_migrate_classic_pair: true,
+            local_path: root.clone(),
+            ..Config::default()
+        };
+        assert!(config.ensure_sync_folder().is_err());
+        assert!(!root.exists());
+        config.backend = CliBackend::Rust;
+        assert!(config.sync_paths().is_err());
+        config.rust_use_main_pair = true;
+        assert!(config.sync_paths().is_ok());
+        config.rust_pair = Some(RustPair {
+            local_path: root,
+            remote_path: "/extra".into(),
+        });
+        assert!(config.sync_paths().is_err());
     }
 
     #[test]
@@ -781,6 +834,7 @@ mod tests {
             backend: CliBackend::Classic,
             rust_pair: None,
             rust_use_main_pair: false,
+            rust_migrate_classic_pair: false,
             local_path: PathBuf::from("/home/user/MySyncFolder"),
             remote_path: "/Documents".to_string(),
             sync_mode: SyncMode::LocalToCloud,
@@ -812,6 +866,7 @@ mod tests {
             backend: CliBackend::Classic,
             rust_pair: None,
             rust_use_main_pair: false,
+            rust_migrate_classic_pair: false,
             local_path: PathBuf::from("/test"),
             remote_path: "/".to_string(),
             sync_mode: SyncMode::TwoWay,
@@ -848,6 +903,7 @@ mod tests {
             backend: CliBackend::Classic,
             rust_pair: None,
             rust_use_main_pair: false,
+            rust_migrate_classic_pair: false,
             local_path: PathBuf::from("/test"),
             remote_path: "/".to_string(),
             sync_mode: SyncMode::TwoWay,
@@ -869,6 +925,7 @@ mod tests {
             backend: CliBackend::Classic,
             rust_pair: None,
             rust_use_main_pair: false,
+            rust_migrate_classic_pair: false,
             local_path: PathBuf::from("/test"),
             remote_path: "/".to_string(),
             sync_mode: SyncMode::TwoWay,
@@ -944,6 +1001,7 @@ mod tests {
             backend: CliBackend::Classic,
             rust_pair: None,
             rust_use_main_pair: false,
+            rust_migrate_classic_pair: false,
             local_path: PathBuf::from("/custom/sync/path"),
             remote_path: "/MyFolder".to_string(),
             sync_mode: SyncMode::LocalBackup,
@@ -981,6 +1039,7 @@ mod tests {
             backend: CliBackend::Classic,
             rust_pair: None,
             rust_use_main_pair: false,
+            rust_migrate_classic_pair: false,
             local_path: sync_path.clone(),
             remote_path: "/".to_string(),
             sync_mode: SyncMode::TwoWay,
@@ -1012,6 +1071,7 @@ mod tests {
             backend: CliBackend::Classic,
             rust_pair: None,
             rust_use_main_pair: false,
+            rust_migrate_classic_pair: false,
             local_path: sync_path.clone(),
             remote_path: "/".to_string(),
             sync_mode: SyncMode::TwoWay,

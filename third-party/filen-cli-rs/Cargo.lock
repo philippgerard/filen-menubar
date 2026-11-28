@@ -2176,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "filen-cli"
-version = "0.3.1-menubar.3"
+version = "0.3.1-menubar.4"
 dependencies = [
  "ansi-width",
  "anstyle",
@@ -2212,6 +2212,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "rustix",
  "self-replace",
  "semver",
  "serde",

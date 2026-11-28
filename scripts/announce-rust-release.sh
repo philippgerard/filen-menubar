@@ -47,7 +47,7 @@ url="https://github.com/$repo"
 gh issue comment 15 --repo "$repo" --body-file - <<EOF_COMMENT
 [$tag]($url/releases/tag/$tag) ships the Rust CLI as an opt-in sync backend on Apple silicon macOS and x86_64 Linux. Classic remains the default. Both helpers are included in the app.
 
-Rust can watch your main folder, including the entire Filen drive if you sync its root. Switching an existing Classic pair requires a completed Rust baseline for that pair. The [main sync guide]($url/blob/$tag/README.md#use-rust-for-your-main-sync) explains the settings and migration requirement. You can also [set up a separate folder pair]($url/blob/$tag/README.md#set-up-a-separate-rust-pair).
+Rust can watch your main folder, including the entire Filen drive if you sync its root. The [main sync guide for this release]($url/blob/$tag/README.md#use-rust-for-your-main-sync) explains how to prepare an existing Classic folder and enable Rust. You can also [set up a separate folder pair]($url/blob/$tag/README.md#set-up-a-separate-rust-pair).
 
 $marker
 EOF_COMMENT
