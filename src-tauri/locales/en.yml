@@ -2,13 +2,17 @@ _version: 1
 
 # Menu items
 menu:
+  prepare_migration: "Start migration preparation"
+  migration_prepared_hint: "Turn off rustMigrateClassicPair in Settings and restart to enable sync."
+  reinstall_backend: "Reinstall Filen Menubar to restore the bundled backend"
+  review_sync: "Review the pair in the Rust CLI"
   status: "Status: %{status}"
   up_to_date: "All files synced"
   up_to_date_at: "All files synced · %{time}"
   no_internet: "No internet connection"
   paused_hint: "Syncing is paused"
-  files_remaining: "%{count} files remaining..."
-  file_remaining: "1 file remaining..."
+  operations_remaining: "%{count} operations remaining..."
+  operation_remaining: "1 operation remaining..."
   no_active_transfer: "No active transfer"
   open_local_folder: "Open Local Folder"
   open_web_ui: "Open Web UI"
@@ -25,6 +29,11 @@ menu:
 
 # Sync states
 status:
+  migration_paused: "Migration paused"
+  preparing_migration: "Checking Classic migration"
+  migration_prepared: "Migration prepared · Sync paused"
+  migration_held: "Migration needs attention"
+  attention_required: "Sync needs attention"
   starting: "Starting"
   not_logged_in: "Not Logged In"
   synced: "Synced"
@@ -42,8 +51,33 @@ tooltip:
   syncing_file: "Filen - Syncing 1 file"
   status: "Filen - %{status}"
 
+migration:
+  existing_baseline: "An existing Rust baseline needs review with a guarded dry run."
+  busy: "Pause the other sync process, then retry."
+  account: "Check the Classic session and the account saved in the Rust profile."
+  rules: "Review the ignore rules in Settings and .filenignore."
+  pair: "Check the configured roots and sync mode."
+  verification: "Compare the local and remote trees and resolve differences before retrying."
+  publication: "Check the Rust profile and available disk space."
+  unknown: "Enable file logging in Settings and retry to see the CLI diagnostic."
+
+config:
+  migration_selection: "rustMigrateClassicPair requires backend rust and rustUseMainPair true, with rustPair omitted."
+  missing: "Set rustPair for a dedicated pair or rustUseMainPair for your main pair."
+  local: "Specify an existing local sync folder using an absolute path without parent-directory components."
+  remote: "Use an absolute Filen path without traversal components. Only the main pair can use the drive root."
+  overlap: "Choose separate local folders for the Rust and classic backends."
+  internal: "Choose a sync folder separate from Filen’s application and credential directories."
+  unresolved: "The configured directory could not be resolved."
+  ambiguous: "Choose either rustPair or rustUseMainPair in the configuration."
+  unsafe_main: "Choose a dedicated main sync folder outside system directories and Filen’s internal drive folder."
+  name_invalid: "FILEN_MENUBAR_CONFIG_NAME accepts the value rust-main. Leave it unset for the standard configuration."
+  main_launch: "The dedicated Rust configuration must select backend rust and rustUseMainPair true, with rustPair omitted."
+
 # Dialogs
 dialog:
+  session_failed: "The CLI could not check your session. Please try again."
+  logout_failed: "The CLI could not log out. Sync is paused."
   logout_title: "Confirm Logout"
   logout_message: "This will log you out of Filen and stop syncing. You can log in again from the tray menu."
   logout_confirm: "Logout"
@@ -60,6 +94,11 @@ dialog:
   update_check_failed_title: "Update Check Failed"
   update_check_failed_message: "Could not check for updates. Please check your internet connection and try again."
 
+about:
+  version: "Version %{version}"
+  description: "Cloud sync for Filen on macOS and Linux."
+  licenses: "Menubar uses the MIT license. The bundled Classic and Rust CLIs use the GNU AGPL v3."
+
 # In-app login window
 login:
   window_title: "Log in"
@@ -70,6 +109,9 @@ login:
   password_label: "Password"
   password_placeholder: "Enter your password"
   persist_note: "Your session will be encrypted by the Filen CLI and protected with your system keychain."
+  rust_persist_note: "The Rust CLI stores this session in your system keychain."
+  rust_alternative_title: "Rust CLI sign-in"
+  rust_alternative_note: "This account is used by the Rust CLI backend. Your classic CLI session is kept separately."
   alternative_title: "Bundled sign-in"
   alternative_note: "Sign-in runs locally through the bundled Filen CLI. No separate CLI installation or terminal step is required."
   submit: "Log in"

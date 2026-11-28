@@ -34,6 +34,7 @@ mod events;
 pub mod framer;
 pub mod network;
 pub mod process;
+mod rust_events;
 
 pub use discovery::{bundled_cli_version, bundled_cli_version_output, FilenCliRuntime};
 pub use events::{CliErrorEvent, CliEvent, TransferData};
@@ -46,7 +47,9 @@ pub use process::{ProcessHandle, ProcessRunner, TokioProcessRunner};
 use crate::activity::ActivityHistory;
 use crate::config::Config;
 use crate::error::CliError;
-use crate::state::{AppState, CurrentTransfer, StorageInfo, SyncState, TransferDirection};
+use crate::state::{
+    AppState, CurrentTransfer, MigrationHoldReason, StorageInfo, SyncState, TransferDirection,
+};
 use network::is_network_error;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -77,6 +80,29 @@ fn is_task_operation(operation: Option<&str>) -> bool {
                 | "renameRemoteFile"
         )
     )
+}
+
+async fn update_transfer(
+    state: &AppState,
+    direction: TransferDirection,
+    path: &str,
+    bytes: u64,
+    size: u64,
+) {
+    let filename = std::path::Path::new(path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_owned());
+    let mut transfer = CurrentTransfer::new(direction, filename, size);
+    transfer.bytes = bytes;
+    log::debug!(
+        "Transfer progress: {:?} {}% ({}/{})",
+        direction,
+        transfer.progress_percent(),
+        bytes,
+        size
+    );
+    state.set_current_transfer(Some(transfer)).await;
 }
 
 /// Handle a parsed CLI event and update app state accordingly.
@@ -178,26 +204,14 @@ async fn handle_cli_event(state: &AppState, activity: &ActivityHistory, event: C
                 {
                     // Update current transfer info (only for actual file transfers)
                     if let (Some(dir), Some(path)) = (direction, &transfer_data.relative_path) {
-                        // Extract filename from path
-                        let filename = std::path::Path::new(path)
-                            .file_name()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_else(|| path.clone());
-
-                        let size = transfer_data.size.unwrap_or(0);
-                        let bytes = transfer_data.bytes.unwrap_or(0);
-
-                        let mut transfer = CurrentTransfer::new(dir, filename, size);
-                        transfer.bytes = bytes;
-
-                        log::debug!(
-                            "Transfer progress: {:?} {}% ({}/{})",
+                        update_transfer(
+                            state,
                             dir,
-                            transfer.progress_percent(),
-                            bytes,
-                            size
-                        );
-                        state.set_current_transfer(Some(transfer)).await;
+                            path,
+                            transfer_data.bytes.unwrap_or(0),
+                            transfer_data.size.unwrap_or(0),
+                        )
+                        .await;
                     }
                 } else if transfer_type == Some("error") {
                     // Clear current transfer on error
@@ -320,7 +334,7 @@ impl BoundedLineFramer {
         }
     }
 
-    fn push_chunk(&mut self, chunk: &[u8]) -> Vec<String> {
+    fn push_chunk(&mut self, chunk: &[u8]) -> Vec<Option<String>> {
         let mut records = Vec::new();
 
         for &byte in chunk {
@@ -333,18 +347,19 @@ impl BoundedLineFramer {
 
             if byte == b'\n' {
                 if let Some(record) = self.take_record() {
-                    records.push(record);
+                    records.push(Some(record));
                 }
                 continue;
             }
 
             if self.buffer.len() == self.max_bytes {
                 log::warn!(
-                    "Discarding oversized CLI stderr record after {} buffered bytes",
+                    "Discarding oversized CLI record after {} buffered bytes",
                     self.buffer.len()
                 );
                 self.buffer.clear();
                 self.discarding = true;
+                records.push(None);
                 continue;
             }
 
@@ -412,6 +427,42 @@ struct CliLifecycle {
     supervisor: Option<JoinHandle<()>>,
 }
 
+#[derive(Default)]
+struct MigrationReport {
+    prepared: AtomicBool,
+    held: std::sync::OnceLock<MigrationHoldReason>,
+}
+
+impl MigrationReport {
+    fn record(&self, line: &str) {
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "event")]
+        enum Event {
+            #[serde(rename = "classicMigrationPrepared")]
+            Prepared,
+            #[serde(rename = "classicMigrationHeld")]
+            Held { reason: MigrationHoldReason },
+        }
+        match serde_json::from_str::<Event>(line) {
+            Ok(Event::Prepared) => self.prepared.store(true, Ordering::Relaxed),
+            Ok(Event::Held { reason }) => {
+                let _ = self.held.set(reason);
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn final_state(&self, exited_successfully: bool) -> SyncState {
+        if let Some(reason) = self.held.get() {
+            SyncState::MigrationHeld(*reason)
+        } else if exited_successfully && self.prepared.load(Ordering::Relaxed) {
+            SyncState::MigrationPrepared
+        } else {
+            SyncState::MigrationHeld(MigrationHoldReason::Unknown)
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ProcessGeneration {
     state: AppState,
@@ -419,6 +470,9 @@ struct ProcessGeneration {
     active_generation: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     number: u64,
+    rust_beta: bool,
+    migration: Option<Arc<MigrationReport>>,
+    terminal_failure: Arc<std::sync::OnceLock<SyncState>>,
 }
 
 impl ProcessGeneration {
@@ -476,7 +530,7 @@ impl CliManager {
             && self.start_epoch.load(Ordering::SeqCst) == permit.epoch
     }
 
-    /// Check that the bundled helper exists and is exactly the patched version.
+    /// Verify the selected executable against its pinned version.
     async fn check_cli_once(&self) -> bool {
         self.check_cli_once_with_timeout(Duration::from_secs(5))
             .await
@@ -484,11 +538,12 @@ impl CliManager {
 
     async fn check_cli_once_with_timeout(&self, probe_timeout: Duration) -> bool {
         log::info!(
-            "Checking bundled Filen CLI at: {}",
+            "Checking Filen CLI at: {}",
             self.runtime.command().display()
         );
 
         let mut cmd = Command::new(self.runtime.command());
+        self.runtime.configure_command(&mut cmd);
         cmd.args(self.runtime.common_args())
             .arg("--version")
             .stdin(Stdio::null()) // Prevent hanging on stdin when running from autostart
@@ -500,13 +555,13 @@ impl CliManager {
         match timeout(probe_timeout, cmd.output()).await {
             Ok(Ok(output)) => {
                 let version = String::from_utf8_lossy(&output.stdout);
-                let expected_version = bundled_cli_version_output();
+                let expected_version = self.runtime.expected_version_output();
                 let available = output.status.success() && version.trim() == expected_version;
                 if available {
-                    log::info!("Bundled Filen CLI available: {}", version.trim());
+                    log::info!("Filen CLI available: {}", version.trim());
                 } else {
                     log::warn!(
-                        "Bundled Filen CLI failed version validation: status={}, output={:?}, expected={:?}",
+                        "Filen CLI failed version validation: status={}, output={:?}, expected={:?}",
                         output.status,
                         version.trim(),
                         expected_version
@@ -525,20 +580,30 @@ impl CliManager {
         }
     }
 
-    /// Check whether the exact helper packaged beside this executable runs.
-    /// Unlike PATH discovery, a bundled resource cannot appear later, so one
-    /// bounded probe is sufficient and avoids delaying a useful error state.
+    /// Probe the selected helper at its fixed path.
     pub async fn is_cli_available(&self) -> bool {
         self.check_cli_once().await
     }
 
-    fn sync_command(&self, sync_pairs_path: &std::path::Path) -> Command {
+    fn sync_command(&self, sync_pairs_path: &std::path::Path, config: &Config) -> Command {
         let mut cmd = Command::new(self.runtime.command());
-        cmd.args(self.runtime.common_args())
-            .arg("--verbose")
-            .arg("sync")
-            .arg(sync_pairs_path)
-            .arg("--continuous")
+        self.runtime.configure_command(&mut cmd);
+        cmd.args(self.runtime.common_args());
+        if self.runtime.is_rust_beta() {
+            cmd.args(["--no-input", "--json", "sync"]);
+            if config.rust_use_main_pair {
+                cmd.arg("--require-existing-pair");
+            }
+            if config.rust_migrate_classic_pair {
+                cmd.arg("--migrate-classic-pair");
+            }
+            cmd.arg(sync_pairs_path);
+        } else {
+            cmd.args(["--verbose", "sync"])
+                .arg(sync_pairs_path)
+                .arg("--continuous");
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -574,6 +639,29 @@ impl CliManager {
             return Ok(());
         }
 
+        if self.runtime.is_rust_beta() != (config.backend == crate::config::CliBackend::Rust) {
+            return Err(CliError::SyncPairs(
+                "Selected backend does not match the CLI runtime".into(),
+            ));
+        }
+        // Both settings files share a lock. A Rust main-pair process requires
+        // exclusive access, also when resumed later as an ordinary watcher.
+        // Other writers can continue using separate folders concurrently.
+        let lock_path = Config::config_path()
+            .map_err(|e| CliError::SyncPairs(e.to_string()))?
+            .with_file_name("sync-writer.lock");
+        let writer_lock = match Self::lock_writer(
+            &lock_path,
+            self.runtime.is_rust_beta() && config.rust_use_main_pair,
+        ) {
+            Err(error @ CliError::WriterBusy) => {
+                self.state
+                    .set_sync_state(error.start_failure_state(config.rust_migrate_classic_pair))
+                    .await;
+                return Err(error);
+            }
+            result => result?,
+        };
         // Generate syncPairs.json with ignore patterns
         let sync_pairs_path = config.write_sync_pairs().map_err(|e| {
             log::error!("Failed to write sync pairs: {}", e);
@@ -585,7 +673,7 @@ impl CliManager {
             log::info!("Sync start was cancelled before process launch");
             return Ok(());
         }
-        self.start_sync_locked(config, &sync_pairs_path, &mut lifecycle)
+        self.start_sync_locked(config, &sync_pairs_path, &mut lifecycle, Some(writer_lock))
             .await
     }
 
@@ -615,8 +703,51 @@ impl CliManager {
         if !self.permit_is_current(permit) {
             return Ok(());
         }
-        self.start_sync_locked(config, sync_pairs_path, &mut lifecycle)
+        self.start_sync_locked(config, sync_pairs_path, &mut lifecycle, None)
             .await
+    }
+
+    fn lock_writer(path: &std::path::Path, exclusive: bool) -> Result<std::fs::File, CliError> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let lock = options.open(path)?;
+        if !lock.metadata()?.is_file() {
+            return Err(std::io::Error::other("Expected a regular sync writer lock file").into());
+        }
+        let result = if exclusive {
+            lock.try_lock()
+        } else {
+            lock.try_lock_shared()
+        };
+        match result {
+            Ok(()) => Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => Err(CliError::WriterBusy),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    #[cfg(unix)]
+    fn inherit_writer_lock(cmd: &mut Command, lock: &std::fs::File) {
+        use std::os::fd::AsRawFd;
+        let fd = lock.as_raw_fd();
+        // Keep the same flock in the child if the app is killed. Clear
+        // close-on-exec only in that child. fcntl is async-signal-safe,
+        // and the parent keeps the file alive through spawn and wait.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
 
     async fn start_sync_locked(
@@ -624,24 +755,28 @@ impl CliManager {
         config: &Config,
         sync_pairs_path: &std::path::Path,
         lifecycle: &mut CliLifecycle,
+        writer_lock: Option<std::fs::File>,
     ) -> Result<(), CliError> {
+        let (local, remote) = config
+            .sync_paths()
+            .map_err(|e| CliError::SyncPairs(e.to_string()))?;
         log::info!(
             "Sync config: local={}, remote={}, mode={}, ignore={:?}, excludeDotFiles={}",
-            config.local_path.display(),
-            config.remote_path,
+            local.display(),
+            remote,
             config.sync_mode,
             config.ignore,
             config.exclude_dot_files
         );
 
         // Don't pass credentials - CLI will use its stored session.
-        // Use --verbose to get detailed file sync information.
-        log::info!(
-            "Using bundled Filen CLI at: {}",
-            self.runtime.command().display()
-        );
+        log::info!("Using Filen CLI at: {}", self.runtime.command().display());
 
-        let mut cmd = self.sync_command(sync_pairs_path);
+        let mut cmd = self.sync_command(sync_pairs_path, config);
+        #[cfg(unix)]
+        if let Some(lock) = &writer_lock {
+            Self::inherit_writer_lock(&mut cmd, lock);
+        }
         let mut child = cmd.spawn()?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -650,7 +785,13 @@ impl CliManager {
         // before permit validation lets a completed pause be overwritten by a
         // stale restart. The lifecycle lock and successful spawn make this the
         // authoritative transition. Explicit starts already set the same state.
-        self.state.set_sync_state(SyncState::Scanning).await;
+        self.state
+            .set_sync_state(if config.rust_migrate_classic_pair {
+                SyncState::PreparingMigration
+            } else {
+                SyncState::Scanning
+            })
+            .await;
 
         lifecycle.next_generation = lifecycle.next_generation.wrapping_add(1).max(1);
         let generation = lifecycle.next_generation;
@@ -665,6 +806,9 @@ impl CliManager {
             active_generation: self.active_generation.clone(),
             running: self.running.clone(),
             number: generation,
+            rust_beta: self.runtime.is_rust_beta(),
+            migration: config.rust_migrate_classic_pair.then(Arc::default),
+            terminal_failure: Arc::default(),
         };
         lifecycle.supervisor = Some(tokio::spawn(Self::supervise_process(
             child,
@@ -672,6 +816,7 @@ impl CliManager {
             stderr,
             process_generation,
             stop_rx,
+            writer_lock,
         )));
 
         Ok(())
@@ -718,25 +863,20 @@ impl CliManager {
         stderr: Option<tokio::process::ChildStderr>,
         generation: ProcessGeneration,
         mut stop_rx: oneshot::Receiver<()>,
+        _writer_lock: Option<std::fs::File>,
     ) {
         let stdout_monitor =
             stdout.map(|stdout| tokio::spawn(Self::monitor_stdout(stdout, generation.clone())));
         let stderr_monitor =
             stderr.map(|stderr| tokio::spawn(Self::monitor_stderr(stderr, generation.clone())));
 
-        let intentional = tokio::select! {
+        let exit = tokio::select! {
             biased;
             _ = &mut stop_rx => {
-                Self::terminate_process_tree(&mut child).await;
-                true
+                Self::terminate_process_tree(&mut child, generation.rust_beta).await;
+                None
             }
-            result = child.wait() => {
-                match result {
-                    Ok(status) => log::warn!("CLI process exited unexpectedly: {status}"),
-                    Err(error) => log::error!("Failed to wait for CLI process: {error}"),
-                }
-                false
-            }
+            result = child.wait() => Some(result),
         };
 
         // `child.wait()` has completed (naturally or through termination), so
@@ -748,16 +888,39 @@ impl CliManager {
             Self::join_monitor(stderr_monitor, "stderr")
         );
 
-        if intentional || !generation.is_active() {
+        let Some(exit) = exit.filter(|_| generation.is_active()) else {
             log::info!("CLI process stopped intentionally");
             return;
+        };
+        let successful_exit = exit.as_ref().is_ok_and(|s| s.success());
+        let usage_error = match exit {
+            Ok(status) => {
+                log::info!("CLI process exited: {status}");
+                generation.rust_beta && status.code() == Some(2)
+            }
+            Err(error) => {
+                log::error!("Failed to wait for CLI process: {error}");
+                false
+            }
+        };
+        // Read the final reason after both pipes have drained. stdout and
+        // stderr may arrive in either order even when the child wrote in order.
+        let final_state = if let Some(migration) = &generation.migration {
+            migration.final_state(successful_exit)
+        } else if let Some(reason) = generation.terminal_failure.get() {
+            *reason
+        } else if usage_error {
+            SyncState::AttentionRequired
+        } else if generation.state.get_sync_state().await == SyncState::Offline {
+            SyncState::Offline
+        } else {
+            SyncState::Error
+        };
+        if generation.rust_beta {
+            generation.state.set_pending_count(0).await;
+            generation.state.set_current_transfer(None).await;
         }
-
-        // Stderr has now been fully processed, so preserve its more specific
-        // Offline diagnosis instead of replacing it with a generic error.
-        if generation.state.get_sync_state().await != SyncState::Offline {
-            generation.state.set_sync_state(SyncState::Error).await;
-        }
+        generation.state.set_sync_state(final_state).await;
         let _ = generation.active_generation.compare_exchange(
             generation.number,
             0,
@@ -767,6 +930,15 @@ impl CliManager {
     }
 
     async fn monitor_stdout(stdout: tokio::process::ChildStdout, generation: ProcessGeneration) {
+        if generation.rust_beta {
+            Self::monitor_lines(
+                stdout,
+                generation,
+                Some(rust_events::RustSyncEvents::default()),
+            )
+            .await;
+            return;
+        }
         let mut reader = BufReader::new(stdout);
         let mut chunk = [0_u8; 64 * 1024];
         let mut pending = Vec::new();
@@ -808,48 +980,64 @@ impl CliManager {
     }
 
     async fn monitor_stderr(stderr: tokio::process::ChildStderr, generation: ProcessGeneration) {
-        let mut reader = BufReader::new(stderr);
+        Self::monitor_lines(stderr, generation, None).await;
+    }
+
+    // Continue draining both pipes during a requested stop: the Rust CLI
+    // prints final events while it finishes its pass and releases the drive lock.
+    async fn monitor_lines(
+        stream: impl tokio::io::AsyncRead + Unpin,
+        generation: ProcessGeneration,
+        mut rust_events: Option<rust_events::RustSyncEvents>,
+    ) {
+        let mut reader = BufReader::new(stream);
         let mut chunk = [0_u8; 16 * 1024];
-        let mut framer = BoundedLineFramer::new(MAX_STDERR_RECORD_BYTES);
+        let limit = if rust_events.is_some() {
+            1024 * 1024
+        } else {
+            MAX_STDERR_RECORD_BYTES
+        };
+        let mut framer = BoundedLineFramer::new(limit);
         let mut network_error_detected = false;
 
         loop {
-            if !generation.is_active() {
-                break;
-            }
-
-            match reader.read(&mut chunk).await {
-                Ok(bytes_read) if bytes_read > 0 => {
-                    if !generation.is_active() {
-                        break;
-                    }
-                    for line in framer.push_chunk(&chunk[..bytes_read]) {
-                        if !generation.is_active() {
-                            break;
+            let bytes_read = match reader.read(&mut chunk).await {
+                Ok(bytes_read) => bytes_read,
+                Err(error) => {
+                    log::warn!("Failed reading CLI output: {error}");
+                    break;
+                }
+            };
+            let records = if bytes_read == 0 {
+                framer.finish().into_iter().map(Some).collect()
+            } else {
+                framer.push_chunk(&chunk[..bytes_read])
+            };
+            for record in records {
+                if let Some(migration) = &generation.migration {
+                    if let Some(line) = record {
+                        if rust_events.is_some() {
+                            migration.record(&line);
+                        } else {
+                            log::warn!("Migration CLI stderr: {line}");
                         }
+                    }
+                    continue;
+                }
+                if let Some(events) = &mut rust_events {
+                    let state = generation.is_active().then_some(&generation.state);
+                    events
+                        .record(state, &generation.activity, record.as_deref())
+                        .await;
+                } else if generation.is_active() {
+                    if let Some(line) = record {
                         Self::handle_stderr_record(&generation, &mut network_error_detected, &line)
                             .await;
                     }
                 }
-                Ok(_) => {
-                    if generation.is_active() {
-                        if let Some(line) = framer.finish() {
-                            Self::handle_stderr_record(
-                                &generation,
-                                &mut network_error_detected,
-                                &line,
-                            )
-                            .await;
-                        }
-                    }
-                    break;
-                }
-                Err(error) => {
-                    if generation.is_active() {
-                        log::warn!("Failed reading CLI stderr: {error}");
-                    }
-                    break;
-                }
+            }
+            if bytes_read == 0 {
+                break;
             }
         }
     }
@@ -860,6 +1048,16 @@ impl CliManager {
         line: &str,
     ) {
         log::warn!("CLI stderr: {}", line);
+
+        if generation.rust_beta {
+            if let Some(reason) = rust_events::terminal_failure(line) {
+                let _ = generation.terminal_failure.set(reason);
+                generation.state.set_sync_state(reason).await;
+            } else if is_network_error(line) {
+                generation.state.set_sync_state(SyncState::Offline).await;
+            }
+            return;
+        }
 
         if let Ok(err_event) = serde_json::from_str::<CliErrorEvent>(line) {
             if err_event.event_type.as_deref() == Some("error") {
@@ -903,28 +1101,31 @@ impl CliManager {
     /// Terminate the CLI and any children it spawned.
     ///
     /// On Unix the CLI runs in its own process group (see `start_sync`), so we
-    /// first send SIGTERM to the group for a graceful shutdown, then escalate
-    /// to SIGKILL if it hasn't exited shortly after.
-    async fn terminate_process_tree(child: &mut Child) {
+    /// let the Rust watch finish its current pass on SIGINT. Classic handles
+    /// SIGTERM. Escalate if a wedged helper never releases the drive lock.
+    async fn terminate_process_tree(child: &mut Child, rust_beta: bool) {
         #[cfg(unix)]
         {
             if let Some(pid) = child.id() {
                 let pgid = pid as i32;
+                let (signal, grace) = if rust_beta {
+                    (libc::SIGINT, Duration::from_secs(30))
+                } else {
+                    (libc::SIGTERM, Duration::from_secs(2))
+                };
                 unsafe {
-                    libc::killpg(pgid, libc::SIGTERM);
+                    libc::killpg(pgid, signal);
                 }
-                // Give the CLI a moment to shut down cleanly
-                if matches!(
-                    timeout(Duration::from_secs(2), child.wait()).await,
-                    Ok(Ok(_))
-                ) {
+                if matches!(timeout(grace, child.wait()).await, Ok(Ok(_))) {
                     // Reap any stragglers in the group
                     unsafe {
                         libc::killpg(pgid, libc::SIGKILL);
                     }
                     return;
                 }
-                log::warn!("CLI did not exit after SIGTERM, sending SIGKILL");
+                log::warn!(
+                    "CLI did not exit after the graceful shutdown deadline, sending SIGKILL"
+                );
                 unsafe {
                     libc::killpg(pgid, libc::SIGKILL);
                 }
@@ -1047,6 +1248,37 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn writer_lock_refuses_a_dangling_link_without_creating_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("sync-file");
+        let lock = dir.path().join("writer.lock");
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        assert!(CliManager::lock_writer(&lock, true).is_err());
+        assert!(!target.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn orphaned_cli_keeps_writer_lock_until_its_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let lock = CliManager::lock_writer(&path, true).unwrap();
+        let mut command = tokio::process::Command::new("/bin/sleep");
+        command.arg("10").kill_on_drop(true);
+        CliManager::inherit_writer_lock(&mut command, &lock);
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        drop(lock); // Simulate a host exit while its CLI is still alive.
+        assert!(matches!(
+            CliManager::lock_writer(&path, false),
+            Err(crate::error::CliError::WriterBusy)
+        ));
+        child.kill().await.unwrap();
+        assert!(CliManager::lock_writer(&path, false).is_ok());
+    }
+
+    #[cfg(unix)]
     async fn wait_for_process_exit(pid: i32) {
         for _ in 0..100 {
             if !process_is_alive(pid) {
@@ -1096,13 +1328,13 @@ mod tests {
     fn stderr_framer_discards_oversized_newline_free_record_and_recovers() {
         let mut framer = BoundedLineFramer::new(8);
 
-        assert!(framer.push_chunk(b"1234567890123456").is_empty());
+        assert_eq!(framer.push_chunk(b"1234567890123456"), vec![None]);
         assert!(framer.buffer.is_empty());
         assert!(framer.discarding);
 
         assert_eq!(
             framer.push_chunk(b"still discarded\nhealthy\r\n"),
-            vec!["healthy".to_string()]
+            vec![Some("healthy".to_string())]
         );
         assert!(!framer.discarding);
     }
@@ -1114,6 +1346,104 @@ mod tests {
         assert!(framer.push_chunk(b"final error").is_empty());
         assert_eq!(framer.finish().as_deref(), Some("final error"));
         assert!(framer.finish().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rust_watch_uses_json_and_drains_until_graceful_interrupt() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let command = temp.path().join("test-filen");
+        let pair = temp.path().join("sync pairs.json");
+        std::fs::write(&pair, "[]").unwrap();
+        // Exercise the real pipe and process-group supervision without touching
+        // a Filen account. The trap's final write verifies its stdout stays open.
+        std::fs::write(&command, r#"#!/bin/sh
+[ "$1" = "--skip-update" ] && [ "$2" = "--no-log-file" ] && [ "$3" = "--config-dir" ] || exit 41
+cd "$4" || exit 42
+shift 4
+if [ "$1" = "--version" ]; then echo 'Filen CLI 0.3.1-menubar.4'; exit 0; fi
+[ "$#" = 4 ] && [ "$1" = "--no-input" ] && [ "$2" = "--json" ] && [ "$3" = "sync" ] && [ -f "$4" ] || exit 43
+trap 'echo "{\"event\":\"uploaded\",\"path\":\"late\"}"; echo "{\"event\":\"interrupted\"}"; echo stopped > stopped; exit 0' INT
+echo '{"event":"pass_started"}'
+echo '{"event":"conflict","path":"work/a","reason":"diverged"}'
+echo '{"event":"pass_completed","uploaded":0,"downloaded":0,"local_dirs_created":0,"remote_dirs_created":0,"locally_deleted":0,"remotely_trashed":0,"moved_local":0,"moved_remote":0,"conflicts":["work/a"],"errors":[],"held_deletions":0,"unsyncable":[],"moved_aside":[],"interrupted":0,"paused":false}'
+while :; do sleep 1; done
+"#).unwrap();
+        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = FilenCliRuntime::rust_beta(command, temp.path().to_owned());
+        let state = AppState::new();
+        let manager = CliManager::new(state.clone(), runtime);
+        assert!(manager.is_cli_available().await);
+        manager
+            .start_sync_with_pairs_path(&Config::default(), &pair)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.get_sync_state().await != SyncState::AttentionRequired {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("watch should deliver the held conflict");
+        assert!(state.get_last_synced().await.is_none());
+        tokio::time::timeout(Duration::from_secs(5), manager.stop_sync())
+            .await
+            .expect("SIGINT should stop the watch");
+        assert!(temp.path().join("stopped").is_file());
+        let history = manager.activity_history().snapshot_newest_first();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].relative_path, "late");
+        assert!(!manager.is_running().await);
+        assert_eq!(state.get_sync_state().await, SyncState::AttentionRequired);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rust_watch_keeps_the_terminal_diagnosis_after_both_pipes_close() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (stderr, code, expected) in [
+            (
+                r#"{"error":{"message":"connection reset by peer","kind":"failure","exitCode":1}}"#,
+                1,
+                SyncState::Offline,
+            ),
+            (
+                r#"{"error":{"message":"Not logged in: Cannot ask for Email","kind":"usage","exitCode":2}}"#,
+                2,
+                SyncState::AttentionRequired,
+            ),
+            ("argument rejected by clap", 2, SyncState::AttentionRequired),
+            (
+                r#"{"error":{"message":"Permission denied","kind":"failure","exitCode":1}}"#,
+                1,
+                SyncState::Error,
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let command = temp.path().join("test-filen");
+            std::fs::write(&command, format!("#!/bin/sh\necho '{stderr}' >&2\necho '{{\"event\":\"pass_started\"}}'\nexit {code}\n")).unwrap();
+            std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let state = AppState::new();
+            let runtime = FilenCliRuntime::rust_beta(command, temp.path().to_owned());
+            let manager = CliManager::new(state.clone(), runtime);
+            manager
+                .start_sync_with_pairs_path(&Config::default(), &temp.path().join("test-pair"))
+                .await
+                .unwrap();
+            manager
+                .lifecycle
+                .lock()
+                .await
+                .supervisor
+                .take()
+                .unwrap()
+                .await
+                .unwrap();
+            assert_eq!(state.get_sync_state().await, expected);
+        }
     }
 
     #[cfg(unix)]
@@ -1200,6 +1530,30 @@ mod tests {
     }
 
     #[test]
+    fn main_rust_watch_requires_the_seeded_pair() {
+        let runtime =
+            FilenCliRuntime::rust_beta(PathBuf::from("filen-cli"), PathBuf::from("/config"));
+        let manager = CliManager::new(AppState::new(), runtime);
+        let pair = Path::new("/config/syncPairs.json");
+        for main in [true, false] {
+            let command = manager.sync_command(
+                pair,
+                &Config {
+                    rust_use_main_pair: main,
+                    ..Config::default()
+                },
+            );
+            assert_eq!(
+                command
+                    .as_std()
+                    .get_args()
+                    .any(|arg| arg == "--require-existing-pair"),
+                main
+            );
+        }
+    }
+
+    #[test]
     fn sync_command_uses_the_injected_runtime_and_common_arguments() {
         use std::ffi::OsString;
 
@@ -1209,7 +1563,7 @@ mod tests {
             PathBuf::from("/tmp/Filen CLI Data"),
         );
         let manager = CliManager::new(AppState::new(), runtime);
-        let command = manager.sync_command(Path::new("/tmp/sync pairs.json"));
+        let command = manager.sync_command(Path::new("/tmp/sync pairs.json"), &Config::default());
         let args = command
             .as_std()
             .get_args()

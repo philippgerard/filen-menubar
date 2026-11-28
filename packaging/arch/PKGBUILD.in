@@ -18,7 +18,7 @@ arch=('x86_64')
 url="https://github.com/philippgerard/filen-menubar"
 license=('MIT' 'AGPL-3.0-only')
 # Arch equivalents of the .deb's Depends: libgtk-3-0, libwebkit2gtk-4.1-0,
-# libayatana-appindicator3-1. The patched sync backend is bundled and needs no
+# libayatana-appindicator3-1. The sync backends are bundled and need no
 # system Node.js or separately installed Filen CLI.
 depends=('gtk3' 'webkit2gtk-4.1' 'libayatana-appindicator')
 provides=("${_pkgname}=${pkgver}")
@@ -50,8 +50,23 @@ package() {
     }
     chmod 755 "$_runtime"
 
-    [[ ! -e "${pkgdir}/usr/bin/filen-menubar-cli" ]] || {
-        echo "==> bundled runtime must remain app-private, not be installed on PATH" >&2
+    local _rust_cli="${pkgdir}/usr/lib/Filen Menubar/filen-cli/filen-cli-rs"
+    local _rust_licenses="${pkgdir}/usr/lib/Filen Menubar/licenses/filen-cli-rs"
+    # The AUR renderer also accepts older releases that bundled only Classic.
+    if [[ -e "$_rust_cli" || -d "$_rust_licenses" ]]; then
+        [[ -f "$_rust_cli" && -x "$_rust_cli" ]] || {
+            echo "==> bundled Rust CLI was missing or not executable" >&2
+            return 1
+        }
+        local notice
+        for notice in AGPL-3.0.txt README.md RUST-STDLIB.html THIRD_PARTY_NOTICES.txt; do
+            install -Dm644 "$_rust_licenses/$notice" \
+                "${pkgdir}/usr/share/licenses/${pkgname}/filen-cli-rs/$notice"
+        done
+    fi
+
+    [[ ! -e "${pkgdir}/usr/bin/filen-menubar-cli" && ! -e "${pkgdir}/usr/bin/filen-cli-rs" ]] || {
+        echo "==> bundled backends must be app-private" >&2
         return 1
     }
 

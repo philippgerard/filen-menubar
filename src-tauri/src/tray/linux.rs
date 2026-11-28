@@ -54,7 +54,10 @@ impl TrayInterface for LinuxTray {
             let frame_changed = s.animation_frame != animation_frame;
             s.sync_state = state;
             s.animation_frame = animation_frame;
-            let dots_animating = matches!(state, SyncState::Starting | SyncState::Scanning);
+            let dots_animating = matches!(
+                state,
+                SyncState::PreparingMigration | SyncState::Starting | SyncState::Scanning
+            );
             state_changed || (dots_animating && frame_changed)
         } else {
             false
@@ -162,7 +165,10 @@ impl Tray for FilenTray {
         // (color, style, light/dark panel) which custom pixmaps cannot do
         let state = self.state.read().map(|s| s.sync_state).unwrap_or_default();
         match state {
-            SyncState::Error | SyncState::CliNotFound => "dialog-error".to_string(),
+            SyncState::MigrationHeld(_)
+            | SyncState::AttentionRequired
+            | SyncState::Error
+            | SyncState::CliNotFound => "dialog-error".to_string(),
             _ => "folder-sync".to_string(),
         }
     }
@@ -180,7 +186,10 @@ impl Tray for FilenTray {
         // announced by assistive technology
         let state = self.state.read().map(|s| s.sync_state).unwrap_or_default();
         match state {
-            SyncState::Error | SyncState::CliNotFound => ksni::Status::NeedsAttention,
+            SyncState::MigrationHeld(_)
+            | SyncState::AttentionRequired
+            | SyncState::Error
+            | SyncState::CliNotFound => ksni::Status::NeedsAttention,
             _ => ksni::Status::Active,
         }
     }

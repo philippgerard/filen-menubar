@@ -28,7 +28,7 @@ export function registryAuditLock(lock, records) {
   }).join("[[package]]")
 }
 
-export function assessRustAudit(report) {
+export function assessRustAudit(report, appTree = "") {
   assert.ok(report && typeof report === "object" && !Array.isArray(report), "Invalid Rust audit report")
   assert.ok(Array.isArray(report.settings?.ignore) && report.settings.ignore.length === 0, "Rust audit must not ignore advisories")
   assert.deepEqual(report.settings.target_arch, [], "Rust audit must cover all target architectures")
@@ -47,6 +47,16 @@ export function assessRustAudit(report) {
       const fixed = kind === "unsound" && warning.advisory?.id === "RUSTSEC-2024-0429" && warning.advisory?.package === "glib" && warning.package?.name === "glib" && warning.package?.version === "0.18.5"
       const pending = pendingMaintenance.get(warning.package?.name)
       const maintenance = kind === "unmaintained" && pending && warning.advisory?.package === warning.package.name && warning.package.version === pending[0] && warning.advisory?.id === pending[1]
+      // Cargo.lock includes serde_with's optional chrono support even though
+      // no application feature compiles it. Recheck reachability on every run.
+      const inactiveChrono = kind === "unmaintained" && warning.advisory?.id === "RUSTSEC-2026-0543"
+        && warning.advisory?.package === "chrono" && warning.package?.name === "chrono"
+        && warning.package?.version === "0.4.45" && /^filen-menubar v[0-9]/m.test(appTree)
+        && !/^chrono v/m.test(appTree)
+      if (inactiveChrono) {
+        verified.push("chrono@0.4.45: RUSTSEC-2026-0543 (unmaintained optional serde_with dependency; absent from the application build graph)")
+        continue
+      }
       assert.ok(fixed || maintenance, `Unpatched Rust warning: ${warning.advisory?.id ?? kind}`)
       verified.push(fixed
         ? "glib@0.18.5: RUSTSEC-2024-0429 (verified source backport)"
@@ -66,7 +76,11 @@ function auditRustBackports(repo, auditBin) {
     fs.writeFileSync(filename, registryAuditLock(fs.readFileSync(path.join(repo, "src-tauri/Cargo.lock"), "utf8"), records))
     const result = spawnSync(auditBin, ["audit", "--file", filename, "--json", "--deny", "warnings"], { encoding: "utf8", timeout: 120000, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } })
     if (result.error || ![0, 1].includes(result.status)) throw new Error(`Rust audit failed: ${result.error?.message ?? result.stderr}`)
-    const lines = assessRustAudit(JSON.parse(result.stdout))
+    const tree = spawnSync("cargo", ["tree", "--manifest-path", path.join(repo, "src-tauri/Cargo.toml"),
+      "--locked", "--all-features", "--target", "all", "--edges", "normal,build,dev", "--prefix", "none",
+      "--format", "{p}", "--color", "never"], { encoding: "utf8", timeout: 120000, maxBuffer: 8 * 1024 * 1024 })
+    if (tree.status !== 0 || tree.error) throw new Error(`Rust build graph check failed: ${tree.error?.message ?? tree.stderr}`)
+    const lines = assessRustAudit(JSON.parse(result.stdout), tree.stdout)
     if (result.status === 1 && lines.length === 0) throw new Error("Rust audit failed without a reviewed finding")
     for (const line of lines) console.log(line)
     console.log("Rust audit passed, including registry advisories for all vendored crates")

@@ -78,6 +78,12 @@ supported platform's selected keyring features compile those crates: Linux
 uses `dbus-secret-service`, and macOS uses `security-framework`.
 The keyring audit prints its maintenance notices for those entries and fails on
 any vulnerability or unsoundness warning.
+The app uses Jiff for timestamps. Its lock still includes
+`chrono` 0.4.45 through the optional `serde_with` integration. The audit
+reports [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)
+as an unmaintained dependency and requires `cargo tree` to confirm the crate
+is absent from the application's normal, build, and dev dependency graph with
+all application features on all targets. A reachable copy fails the gate.
 For the application lock, all other vulnerabilities and warnings, ignored
 advisories, malformed reports, and audit failures are fatal.
 The application lockfile and package versions are never changed by the gate.

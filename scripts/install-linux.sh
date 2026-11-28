@@ -74,20 +74,22 @@ install_dependencies() {
             print_step "Detected Arch-based distro: $DISTRO"
             print_warning "Installing missing build dependencies (requires sudo)..."
             sudo pacman -S --needed webkit2gtk-4.1 libappindicator-gtk3 librsvg \
-                base-devel curl wget file openssl libxdo nodejs npm rust
+                base-devel curl wget file openssl libxdo nodejs npm rust cmake clang pkgconf dbus
             ;;
         fedora|rhel|centos)
             print_step "Detected Fedora/RHEL-based distro: $DISTRO"
             print_warning "Installing build dependencies (requires sudo)..."
             sudo dnf install -y webkit2gtk4.1-devel openssl-devel curl wget file \
-                libxdo-devel libappindicator-gtk3-devel librsvg2-devel nodejs npm rust cargo
+                libxdo-devel libappindicator-gtk3-devel librsvg2-devel nodejs npm rust cargo \
+                cmake clang gcc-c++ pkgconf-pkg-config dbus-devel
             ;;
         ubuntu|debian|pop|linuxmint|elementary)
             print_step "Detected Debian-based distro: $DISTRO"
             print_warning "Installing build dependencies (requires sudo)..."
             sudo apt update
             sudo apt install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
-                libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev nodejs npm
+                libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev nodejs npm \
+                cmake clang pkg-config libdbus-1-dev
             # Rust via rustup on Debian-based
             if ! command -v cargo &>/dev/null; then
                 print_step "Installing Rust via rustup..."
@@ -100,12 +102,13 @@ install_dependencies() {
             if [[ "$DISTRO_LIKE" == *"arch"* ]]; then
                 print_step "Detected Arch-based distro (via ID_LIKE): $DISTRO"
                 sudo pacman -S --needed webkit2gtk-4.1 libappindicator-gtk3 librsvg \
-                    base-devel curl wget file openssl libxdo nodejs npm rust
+                    base-devel curl wget file openssl libxdo nodejs npm rust cmake clang pkgconf dbus
             elif [[ "$DISTRO_LIKE" == *"debian"* ]] || [[ "$DISTRO_LIKE" == *"ubuntu"* ]]; then
                 print_step "Detected Debian-based distro (via ID_LIKE): $DISTRO"
                 sudo apt update
                 sudo apt install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
-                    libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev nodejs npm
+                    libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev nodejs npm \
+                    cmake clang pkg-config libdbus-1-dev
             else
                 print_error "Unknown distro: $DISTRO"
                 print_warning "Please install dependencies manually. See README.md"
@@ -202,9 +205,25 @@ install_binary() {
     PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
     BINARY_PATH="$PROJECT_ROOT/src-tauri/target/release/filen-menubar"
 
+    local generated="$PROJECT_ROOT/src-tauri/generated"
+    local notice
+    local rust_notices=(AGPL-3.0.txt THIRD_PARTY_NOTICES.txt RUST-STDLIB.html README.md)
+    if [[ ! -x "$generated/filen-cli-rs" ]]; then
+        print_error "Missing bundled Rust CLI. Build Filen Menubar before running setup."
+        return 1
+    fi
+    for notice in "${rust_notices[@]}"; do
+        if [[ ! -s "$generated/licenses/filen-cli-rs/$notice" ]]; then
+            print_error "Missing Rust CLI license file $notice. Rebuild before running setup."
+            return 1
+        fi
+    done
+
     sudo install -Dm755 "$BINARY_PATH" "$INSTALL_DIR/filen-menubar"
     sudo install -Dm755 "$PROJECT_ROOT/src-tauri/generated/filen-cli-node" \
         "$RESOURCE_INSTALL_DIR/filen-cli/node"
+    sudo install -Dm755 "$generated/filen-cli-rs" \
+        "$RESOURCE_INSTALL_DIR/filen-cli/filen-cli-rs"
     sudo install -Dm644 "$PROJECT_ROOT/src-tauri/generated/filen-cli/filen-cli.cjs" \
         "$RESOURCE_INSTALL_DIR/filen-cli/filen-cli.cjs"
     remove_installed_cli_modules
@@ -222,8 +241,12 @@ install_binary() {
         "$RESOURCE_INSTALL_DIR/licenses/filen-cli/THIRD_PARTY_NOTICES.txt"
     sudo install -Dm644 "$PROJECT_ROOT/src-tauri/generated/licenses/filen-cli/runtime.cdx.json" \
         "$RESOURCE_INSTALL_DIR/licenses/filen-cli/runtime.cdx.json"
+    for notice in "${rust_notices[@]}"; do
+        sudo install -Dm644 "$generated/licenses/filen-cli-rs/$notice" \
+            "$RESOURCE_INSTALL_DIR/licenses/filen-cli-rs/$notice"
+    done
     print_success "Binary installed to $INSTALL_DIR/filen-menubar"
-    print_success "Bundled sync backend installed to $RESOURCE_INSTALL_DIR/filen-cli"
+    print_success "Bundled sync backends installed to $RESOURCE_INSTALL_DIR/filen-cli"
 }
 
 # Install icons
@@ -315,13 +338,18 @@ uninstall() {
 
     for resource in \
         "$RESOURCE_INSTALL_DIR/filen-cli/node" \
+        "$RESOURCE_INSTALL_DIR/filen-cli/filen-cli-rs" \
         "$RESOURCE_INSTALL_DIR/filen-cli/filen-cli.cjs" \
         "$RESOURCE_INSTALL_DIR/licenses/filen-menubar/MIT.txt" \
         "$RESOURCE_INSTALL_DIR/licenses/filen-cli/AGPL-3.0.txt" \
         "$RESOURCE_INSTALL_DIR/licenses/filen-cli/README.md" \
         "$RESOURCE_INSTALL_DIR/licenses/filen-cli/NODE-LICENSE.txt" \
         "$RESOURCE_INSTALL_DIR/licenses/filen-cli/THIRD_PARTY_NOTICES.txt" \
-        "$RESOURCE_INSTALL_DIR/licenses/filen-cli/runtime.cdx.json"; do
+        "$RESOURCE_INSTALL_DIR/licenses/filen-cli/runtime.cdx.json" \
+        "$RESOURCE_INSTALL_DIR/licenses/filen-cli-rs/AGPL-3.0.txt" \
+        "$RESOURCE_INSTALL_DIR/licenses/filen-cli-rs/THIRD_PARTY_NOTICES.txt" \
+        "$RESOURCE_INSTALL_DIR/licenses/filen-cli-rs/RUST-STDLIB.html" \
+        "$RESOURCE_INSTALL_DIR/licenses/filen-cli-rs/README.md"; do
         if [ -f "$resource" ]; then
             sudo rm -f "$resource"
         fi

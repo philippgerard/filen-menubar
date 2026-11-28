@@ -35,7 +35,7 @@ pub fn get_animated_dots(animation_frame: u8) -> &'static str {
 /// - "No internet connection" when offline
 /// - "Syncing is paused" when paused
 /// - Animated dots during scanning/starting
-/// - File count when syncing ("1 file remaining" or "X files remaining")
+/// - Pending operations while syncing
 /// - "Up to date" when synced (with the last sync time when known)
 pub fn get_pending_text(
     sync_state: SyncState,
@@ -43,9 +43,28 @@ pub fn get_pending_text(
     animation_frame: u8,
     last_synced: Option<&str>,
 ) -> String {
+    match sync_state {
+        SyncState::MigrationPaused => return rust_i18n::t!("menu.paused_hint").to_string(),
+        SyncState::PreparingMigration => return get_animated_dots(animation_frame).to_string(),
+        SyncState::MigrationPrepared => {
+            return rust_i18n::t!("menu.migration_prepared_hint").to_string()
+        }
+        SyncState::MigrationHeld(reason) => return reason.hint(),
+        _ => {}
+    }
     // For Offline state, show "No internet connection"
     if sync_state == SyncState::Offline {
         return rust_i18n::t!("menu.no_internet").to_string();
+    }
+
+    if sync_state == SyncState::AttentionRequired {
+        return rust_i18n::t!("menu.review_sync").to_string();
+    }
+    if sync_state == SyncState::CliNotFound {
+        return rust_i18n::t!("menu.reinstall_backend").to_string();
+    }
+    if sync_state == SyncState::Error {
+        return sync_state.status_text();
     }
 
     // Paused: make it clear that nothing is being synced right now
@@ -60,10 +79,12 @@ pub fn get_pending_text(
 
     if pending_count > 0 {
         if pending_count == 1 {
-            rust_i18n::t!("menu.file_remaining").to_string()
+            rust_i18n::t!("menu.operation_remaining").to_string()
         } else {
-            rust_i18n::t!("menu.files_remaining", count = pending_count).to_string()
+            rust_i18n::t!("menu.operations_remaining", count = pending_count).to_string()
         }
+    } else if sync_state == SyncState::Syncing {
+        get_animated_dots(animation_frame).to_string()
     } else if sync_state == SyncState::Synced {
         match last_synced {
             Some(time) => rust_i18n::t!("menu.up_to_date_at", time = time).to_string(),
@@ -79,20 +100,26 @@ pub fn get_pending_text(
 /// Pausing makes sense while a sync process is (or should be) running;
 /// resuming while paused. In error states the toggle acts as "stop retrying".
 pub fn pause_resume_enabled(sync_state: SyncState, login_state: Option<bool>) -> bool {
-    login_state == Some(true)
-        && matches!(
-            sync_state,
-            SyncState::Synced
-                | SyncState::Scanning
-                | SyncState::Syncing
-                | SyncState::Paused
-                | SyncState::Error
-                | SyncState::Offline
-        )
+    sync_state.can_prepare_migration()
+        || sync_state == SyncState::PreparingMigration
+        || login_state == Some(true)
+            && matches!(
+                sync_state,
+                SyncState::Synced
+                    | SyncState::Scanning
+                    | SyncState::Syncing
+                    | SyncState::Paused
+                    | SyncState::AttentionRequired
+                    | SyncState::Error
+                    | SyncState::Offline
+            )
 }
 
 /// The label for the pause/resume menu item in the current state
 pub fn pause_resume_label(sync_state: SyncState) -> String {
+    if sync_state.can_prepare_migration() || sync_state == SyncState::MigrationPrepared {
+        return rust_i18n::t!("menu.prepare_migration").to_string();
+    }
     if sync_state == SyncState::Paused {
         rust_i18n::t!("menu.resume").to_string()
     } else {
@@ -190,6 +217,26 @@ mod tests {
     }
 
     #[test]
+    fn held_pass_offers_pause_and_displays_review_hint() {
+        assert!(pause_resume_enabled(
+            SyncState::AttentionRequired,
+            Some(true)
+        ));
+        assert_eq!(
+            get_pending_text(SyncState::AttentionRequired, 0, 0, None),
+            rust_i18n::t!("menu.review_sync").to_string()
+        );
+    }
+
+    #[test]
+    fn missing_backend_suggests_reinstalling_menubar() {
+        assert_eq!(
+            get_pending_text(SyncState::CliNotFound, 0, 0, None),
+            rust_i18n::t!("menu.reinstall_backend").to_string()
+        );
+    }
+
+    #[test]
     fn test_get_pending_text_offline() {
         rust_i18n::set_locale("en");
         let text = get_pending_text(SyncState::Offline, 5, 0, None);
@@ -250,6 +297,28 @@ mod tests {
         assert_ne!(
             pause_resume_label(SyncState::Paused),
             pause_resume_label(SyncState::Syncing)
+        );
+    }
+
+    #[test]
+    fn migration_controls_work_without_a_rust_login_and_stop_after_verification() {
+        use crate::state::MigrationHoldReason;
+        let held = SyncState::MigrationHeld(MigrationHoldReason::Verification);
+        for state in [
+            SyncState::MigrationPaused,
+            held,
+            SyncState::PreparingMigration,
+        ] {
+            assert!(pause_resume_enabled(state, None));
+        }
+        assert!(!pause_resume_enabled(SyncState::MigrationPrepared, None));
+        assert_eq!(
+            get_pending_text(held, 0, 0, None),
+            MigrationHoldReason::Verification.hint()
+        );
+        assert_ne!(
+            get_pending_text(SyncState::MigrationPrepared, 0, 0, None),
+            get_pending_text(SyncState::Synced, 0, 0, None)
         );
     }
 

@@ -145,6 +145,7 @@ if [[ -z "$bun_bin" ]]; then
     exit 1
 fi
 "$bun_bin" "${repo_root}/scripts/check-workflow-build-jobs.mjs"
+node --test "${repo_root}/scripts/announce-rust-release.test.mjs"
 
 for workflow in "$build_workflow" "$checks_workflow"; do
     grep -Fq 'name: Package and smoke-rebuild corresponding source' "$workflow"

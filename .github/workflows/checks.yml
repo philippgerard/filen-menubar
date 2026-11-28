@@ -67,7 +67,7 @@ jobs:
       # backend checkouts. Recreate these inputs from the pinned sources.
       - name: Clear restored backend build inputs
         shell: bash
-        run: rm -rf -- src-tauri/target/filen-cli-build src-tauri/target/node-runtime-cache
+        run: rm -rf -- src-tauri/target/filen-cli-build src-tauri/target/node-runtime-cache src-tauri/target/filen-rust-build
 
       - name: Install Linux dependencies
         if: matrix.platform == 'ubuntu-22.04'
@@ -85,12 +85,19 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             libdbus-1-dev \
+            cmake clang \
             pkg-config \
             binutils \
-            rpm
+            rpm libarchive-tools
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Build both bundled backends
+        run: bash scripts/build-backends.sh
+
+      - name: Package and rebuild Rust CLI corresponding source
+        run: bash scripts/ci-rust-cli-source.sh
 
       - name: Run checks
         run: npm run check
@@ -128,6 +135,7 @@ jobs:
         run: |
           set -euo pipefail
           app_path="$PWD/src-tauri/target/${{ matrix.target }}/release/bundle/macos/Filen Menubar.app"
+          bash scripts/check-bundled-rust-cli.sh "$app_path"
           helper_path="$app_path/Contents/Helpers/filen-menubar-cli"
           runtime_path="$app_path/Contents/Resources/filen-cli"
           addon_path="$runtime_path/node_modules/@jupiterpi/node-keyring/node-keyring.darwin-arm64.node"
@@ -172,7 +180,7 @@ jobs:
             python3 -c 'import json,sys; data=json.load(sys.stdin); print("\n".join(sorted(data)))')"
           [[ "$expected_helper_entitlement_keys" == 'com.apple.security.cs.allow-jit' ]]
           [[ "$helper_entitlement_keys" == $'com.apple.security.cs.allow-jit\ncom.apple.security.cs.disable-library-validation' ]]
-          for file in "$addon_path" "$app_path/Contents/MacOS/filen-menubar"; do
+          for file in "$addon_path" "$app_path/Contents/MacOS/filen-menubar" "$app_path/Contents/Helpers/filen-cli-rs"; do
             entitlements="$(codesign -d --entitlements :- "$file" 2>&1 || true)"
             if grep -Fq '<key>' <<<"$entitlements"; then
               echo "$file unexpectedly has entitlements" >&2
@@ -213,7 +221,7 @@ jobs:
           )
           check_glibc_floor() {
             local file="$1" maximum
-            if readelf --dyn-syms --wide "$file" | grep -Fq '__isoc23_'; then
+            if readelf --dyn-syms --wide "$file" | grep -F '__isoc23_' >/dev/null; then
               echo "$file references an unsupported __isoc23 symbol" >&2
               exit 1
             fi
@@ -227,6 +235,8 @@ jobs:
           check_glibc_floor "$host_path"
           check_glibc_floor "$helper_path"
           check_glibc_floor "$addon_path"
+          check_glibc_floor "$runtime_path/filen-cli-rs"
+          bash scripts/check-bundled-rust-cli.sh "$deb_root" "$rpm"
           for file in \
             "$deb_root/usr/lib/Filen Menubar/licenses/filen-menubar/MIT.txt" \
             "$deb_root/usr/lib/Filen Menubar/licenses/filen-cli/AGPL-3.0.txt" \
@@ -252,6 +262,7 @@ jobs:
           name: ${{ matrix.name }}
           path: |
             src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            ${{ runner.temp }}/filen-rust-cli-*-source.tar.gz
             ${{ runner.temp }}/filen-menubar-cli-*-source.tar.gz
             ${{ runner.temp }}/filen-menubar-cli-*-runtime.cdx.json
             ${{ runner.temp }}/filen-menubar-cli-*-THIRD_PARTY_NOTICES.txt
@@ -265,6 +276,7 @@ jobs:
           path: |
             src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
             src-tauri/target/${{ matrix.target }}/release/bundle/rpm/*.rpm
+            ${{ runner.temp }}/filen-rust-cli-*-source.tar.gz
             ${{ runner.temp }}/filen-menubar-cli-*-source.tar.gz
             ${{ runner.temp }}/filen-menubar-cli-*-runtime.cdx.json
             ${{ runner.temp }}/filen-menubar-cli-*-THIRD_PARTY_NOTICES.txt

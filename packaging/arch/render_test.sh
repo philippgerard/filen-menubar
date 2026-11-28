@@ -25,11 +25,18 @@ fi
 [[ -f "${valid_out}/LICENSE-0.1.30" ]]
 bash -n "${valid_out}/PKGBUILD"
 grep -Fq "license=('MIT' 'AGPL-3.0-only')" "${valid_out}/PKGBUILD"
+# Check for the literal PKGBUILD variables in the rendered file.
+# shellcheck disable=SC2016
 grep -Fq 'local _runtime="${pkgdir}/usr/lib/Filen Menubar/filen-cli/node"' \
     "${valid_out}/PKGBUILD"
+# shellcheck disable=SC2016
 grep -Fq 'local _entrypoint="${pkgdir}/usr/lib/Filen Menubar/filen-cli/filen-cli.cjs"' \
     "${valid_out}/PKGBUILD"
 grep -Fq 'node_modules/@jupiterpi/node-keyring' "${valid_out}/PKGBUILD"
+# shellcheck disable=SC2016
+grep -Fq 'local _rust_cli="${pkgdir}/usr/lib/Filen Menubar/filen-cli/filen-cli-rs"' "${valid_out}/PKGBUILD"
+# shellcheck disable=SC2016
+grep -Fq 'usr/share/licenses/${pkgname}/filen-cli-rs/$notice' "${valid_out}/PKGBUILD"
 if grep -Eq 'filen-cli-bin|nodejs' "${valid_out}/PKGBUILD"; then
     echo "rendered package still depends on an external Filen CLI runtime" >&2
     exit 1

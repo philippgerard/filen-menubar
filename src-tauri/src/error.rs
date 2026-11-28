@@ -40,6 +40,9 @@ pub type Result<T> = std::result::Result<T, AppError>;
 /// Configuration-related errors
 #[derive(Error, Debug)]
 pub enum ConfigError {
+    #[error("{0}")]
+    InvalidRustPair(String),
+
     #[error("Failed to get config directory")]
     NoConfigDir,
 
@@ -59,6 +62,9 @@ pub enum ConfigError {
 /// CLI process errors
 #[derive(Error, Debug)]
 pub enum CliError {
+    #[error("Another Menubar sync process holds the writer lock")]
+    WriterBusy,
+
     #[error("Failed to spawn CLI process: {0}")]
     Spawn(std::io::Error),
 
@@ -72,6 +78,18 @@ pub enum CliError {
 
     #[error("Failed to write sync pairs: {0}")]
     SyncPairs(String),
+}
+
+impl CliError {
+    pub(crate) fn start_failure_state(&self, migration: bool) -> crate::state::SyncState {
+        use crate::state::{MigrationHoldReason, SyncState};
+        match (self, migration) {
+            (Self::WriterBusy, true) => SyncState::MigrationHeld(MigrationHoldReason::Busy),
+            (_, true) => SyncState::MigrationHeld(MigrationHoldReason::Unknown),
+            (Self::WriterBusy, false) => SyncState::AttentionRequired,
+            _ => SyncState::Error,
+        }
+    }
 }
 
 impl From<std::io::Error> for CliError {

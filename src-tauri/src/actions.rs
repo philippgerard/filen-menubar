@@ -43,8 +43,11 @@ pub struct ActionContext<'a> {
 
 /// Open the local sync folder in the system file manager
 pub fn open_folder(config: &Config) {
-    log::info!("Opening sync folder: {:?}", config.local_path);
-    if let Err(e) = open::that(&config.local_path) {
+    let Ok((local, _)) = config.sync_paths() else {
+        return;
+    };
+    log::info!("Opening sync folder: {:?}", local);
+    if let Err(e) = open::that(local) {
         log::error!("Failed to open folder: {}", e);
     }
 }
@@ -61,16 +64,24 @@ pub fn open_web_ui() {
 pub async fn login(ctx: &ActionContext<'_>) {
     log::info!("Login requested");
 
-    if ctx.credentials.exists() {
-        log::info!("Found Filen CLI session, starting sync");
-        start_authenticated_sync(ctx).await;
-    } else {
-        log::info!("No Filen CLI session found, opening login window");
-        if let Err(error) = open_login_window(ctx.app_handle) {
-            log::error!("Failed to open login window: {error}");
+    match ctx.credentials.exists().await {
+        Ok(true) => start_authenticated_sync(ctx).await,
+        Ok(false) => {
+            if let Err(error) = open_login_window(ctx.app_handle) {
+                log::error!("Failed to open login window: {error}");
+                ctx.app_handle
+                    .dialog()
+                    .message(rust_i18n::t!("dialog.login_window_failed_message"))
+                    .title(rust_i18n::t!("dialog.login_help_title"))
+                    .kind(MessageDialogKind::Error)
+                    .blocking_show();
+            }
+        }
+        Err(error) => {
+            log::error!("Could not check the Filen session: {error}");
             ctx.app_handle
                 .dialog()
-                .message(rust_i18n::t!("dialog.login_window_failed_message"))
+                .message(rust_i18n::t!("dialog.session_failed"))
                 .title(rust_i18n::t!("dialog.login_help_title"))
                 .kind(MessageDialogKind::Error)
                 .blocking_show();
@@ -92,8 +103,9 @@ async fn start_authenticated_sync(ctx: &ActionContext<'_>) {
 
     if let Err(error) = ctx.cli_manager.start_sync(ctx.config).await {
         log::error!("Failed to start sync: {error}");
-        ctx.app_state.set_sync_state(SyncState::Error).await;
-        ctx.tray.update_status(&SyncState::Error.status_text());
+        let state = error.start_failure_state(ctx.config.rust_migrate_classic_pair);
+        ctx.app_state.set_sync_state(state).await;
+        ctx.tray.update_status(&state.status_text());
     }
 }
 
@@ -131,11 +143,18 @@ pub fn show_recent_activity(app_handle: &tauri::AppHandle) {
     }
 }
 
+fn focus_existing_window(app_handle: &tauri::AppHandle, label: &str) -> tauri::Result<bool> {
+    let Some(window) = app_handle.get_webview_window(label) else {
+        return Ok(false);
+    };
+    window.show()?;
+    window.unminimize()?;
+    window.set_focus()?;
+    Ok(true)
+}
+
 fn open_activity_window(app_handle: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(window) = app_handle.get_webview_window("activity") {
-        window.show()?;
-        window.unminimize()?;
-        window.set_focus()?;
+    if focus_existing_window(app_handle, "activity")? {
         return Ok(());
     }
 
@@ -158,12 +177,33 @@ fn open_activity_window(app_handle: &tauri::AppHandle) -> Result<(), Box<dyn std
 /// Handle pause/resume action - pause syncing when active, resume when paused
 pub async fn toggle_pause(ctx: &ActionContext<'_>) {
     let current = ctx.app_state.get_sync_state().await;
+    if ctx.config.rust_migrate_classic_pair {
+        if current == SyncState::PreparingMigration {
+            ctx.cli_manager.stop_sync().await;
+            ctx.app_state
+                .set_sync_state(SyncState::MigrationPaused)
+                .await;
+        } else if current.can_prepare_migration() {
+            ctx.app_state
+                .set_sync_state(SyncState::PreparingMigration)
+                .await;
+            if let Err(error) = ctx.cli_manager.start_sync(ctx.config).await {
+                log::error!("Failed to start migration preparation: {error}");
+                ctx.app_state
+                    .set_sync_state(error.start_failure_state(true))
+                    .await;
+            }
+        }
+        return;
+    }
     if current == SyncState::Paused {
         log::info!("Resume requested");
         ctx.app_state.set_sync_state(SyncState::Scanning).await;
         if let Err(e) = ctx.cli_manager.start_sync(ctx.config).await {
             log::error!("Failed to resume sync: {}", e);
-            ctx.app_state.set_sync_state(SyncState::Error).await;
+            ctx.app_state
+                .set_sync_state(e.start_failure_state(false))
+                .await;
         }
     } else {
         log::info!("Pause requested");
@@ -194,7 +234,17 @@ pub async fn logout(ctx: &ActionContext<'_>) {
     if confirmed {
         log::info!("Logout confirmed");
         ctx.cli_manager.stop_sync().await;
-        let _ = ctx.credentials.delete();
+        if let Err(error) = ctx.credentials.delete().await {
+            log::error!("Could not log out of Filen: {error}");
+            ctx.app_state.set_sync_state(SyncState::Paused).await;
+            ctx.app_handle
+                .dialog()
+                .message(rust_i18n::t!("dialog.logout_failed"))
+                .title(rust_i18n::t!("dialog.logout_title"))
+                .kind(MessageDialogKind::Error)
+                .blocking_show();
+            return;
+        }
         ctx.app_state.set_logged_in(false).await;
         ctx.app_state.set_sync_state(SyncState::NotLoggedIn).await;
         ctx.tray.set_login_state(Some(false));
@@ -278,27 +328,49 @@ pub fn show_logs() {
     }
 }
 
-/// Show the About dialog
-pub fn show_about(app_handle: &tauri::AppHandle) {
-    log::info!("About requested");
+#[derive(serde::Serialize)]
+pub struct AboutCopy {
+    locale: String,
+    version: String,
+    description: String,
+    licenses: String,
+}
 
-    let version = env!("CARGO_PKG_VERSION");
-    let about_text = format!(
-        "Version {}\n\n\
-         A lightweight menubar app for Filen cloud sync.\n\n\
-         Author: Philipp Gerard\n\
-         License: MIT\n\
-         Bundled Filen CLI backend: AGPL-3.0\n\n\
-         https://github.com/philippgerard/filen-menubar",
-        version
-    );
+#[tauri::command]
+pub fn about_copy() -> AboutCopy {
+    AboutCopy {
+        locale: rust_i18n::locale().to_string(),
+        version: rust_i18n::t!("about.version", version = env!("CARGO_PKG_VERSION")).to_string(),
+        description: rust_i18n::t!("about.description").to_string(),
+        licenses: rust_i18n::t!("about.licenses").to_string(),
+    }
+}
 
-    app_handle
-        .dialog()
-        .message(about_text)
-        .title("Filen Menubar")
-        .kind(MessageDialogKind::Info)
-        .blocking_show();
+pub fn show_about(app_handle: &tauri::AppHandle) -> tauri::Result<()> {
+    if focus_existing_window(app_handle, "about")? {
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(app_handle, "about", WebviewUrl::App("about.html".into()))
+        .title(rust_i18n::t!("menu.about"))
+        .inner_size(380.0, 400.0)
+        .resizable(false)
+        .center()
+        .build()?
+        .set_focus()
+}
+
+/// Closing a utility window must leave the tray and its sync process running.
+pub fn hide_utility_window_on_close(window: &tauri::Window, event: &tauri::WindowEvent) {
+    if !matches!(window.label(), "activity" | "about") {
+        return;
+    }
+
+    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        api.prevent_close();
+        if let Err(error) = window.hide() {
+            log::error!("Failed to hide {} window: {error}", window.label());
+        }
+    }
 }
 
 /// Handle the "Check for Updates..." action.
@@ -426,6 +498,15 @@ mod tests {
             assert_eq!(LOGIN_WINDOW_HEIGHT, 475.0);
         } else {
             assert_eq!(LOGIN_WINDOW_HEIGHT, 445.0);
+        }
+    }
+
+    #[test]
+    fn about_identifies_the_running_version_and_bundled_licenses() {
+        let copy = about_copy();
+        assert!(copy.version.contains(env!("CARGO_PKG_VERSION")));
+        for term in ["MIT", "Classic", "Rust", "AGPL"] {
+            assert!(copy.licenses.contains(term));
         }
     }
 

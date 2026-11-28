@@ -3,11 +3,14 @@
 `scripts/install-cargo-audit.mjs` builds cargo-audit 0.23.0 from its official
 crates.io archive, verified against the checksum in `source.json`. The checked-in
 `Cargo.lock` replaces the archive's lock before `cargo install --path --locked`.
-It updates rustix to 1.1.6 for
-[RUSTSEC-2026-0486](https://rustsec.org/advisories/RUSTSEC-2026-0486.html), which
-still affects the upstream 0.23.0 lock. The source code is unchanged.
-The precise Cargo update also normalized six Windows dependency references to
-the existing windows-sys 0.52.0 entry; no other package version changed.
+It pins rustix 1.1.6, quinn-proto 0.11.19, quinn-udp 0.5.16 and url 2.5.9
+for their security fixes.
+
+Published rustsec 0.34.1 still requires gix 0.90, which pulls in heapless 0.8
+through faster-hex. The installer adds Cargo source overrides for rustsec
+and cargo-lock from the same upstream revision. This keeps their shared Rust
+types compatible and picks up the upstream gix 0.91 migration. The resulting
+auditor uses faster-hex 2.1 without heapless. [Upstream gix change](https://github.com/rustsec/rustsec/commit/ba5298789182e2f57f96ce0be48d9fa9c8e5d472)
 
 The tool cache is bound to the archive, lock, installer, host platform and
 architecture. A receipt beside the binary records its hash, so incomplete cached
@@ -20,12 +23,15 @@ The bundled-backend build fingerprint includes the installer, source pin and
 reviewed lock so updates invalidate that build's cached audit as well.
 
 Every `scripts/audit-keyring.sh` invocation first audits this tool lock with
-`--deny warnings`, then applies the existing keyring policy. The application's
-verified-backport and exact maintenance-notice policy remains unchanged.
+`--deny warnings`. A second pass checks crates.io advisories against the
+versions of the Git-sourced packages, using the same advisory database.
+The script then audits the keyring dependencies.
 The auditor is a build tool and is not distributed in Filen Menubar.
 
-To update, verify the crates.io archive checksum, take its upstream lock, apply
-only the required precise security updates, and review the lock diff. Run
+To update, verify the crates.io archive checksum, take its upstream lock,
+apply the source overrides from the installer and the required precise
+security updates, and review the lock diff. Once a compatible rustsec release
+uses gix 0.91 or newer, remove both overrides and regenerate the lock. Run
 `npm run check:rust-audit`; it runs the installer tests, installs the new tool
-and audits the tool, keyring and application.
+and audits the tool, keyring, optional Rust CLI and application.
 Keep `--locked`; do not replace the reviewed graph with install-time resolution.
