@@ -21,6 +21,9 @@ if [[ "${1:-}" == notices && $# == 3 ]]; then
     notices="$generated/licenses/filen-cli-rs"
     install -d -m 0755 "$notices"
     install -m 0644 "$work/THIRD_PARTY_NOTICES.txt" "$notices/THIRD_PARTY_NOTICES.txt"
+    # The standard library is statically linked outside the Cargo package graph.
+    sysroot="$(rustup run "$nightly" rustc --print sysroot)"
+    install -m 0644 "$sysroot/share/doc/rust/COPYRIGHT-library.html" "$notices/RUST-STDLIB.html"
     install -m 0644 "$workspace/LICENSE" "$notices/AGPL-3.0.txt"
     install -m 0644 "$inputs/README.md" "$notices/README.md"
     exit 0

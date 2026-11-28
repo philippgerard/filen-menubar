@@ -207,7 +207,7 @@ install_binary() {
 
     local generated="$PROJECT_ROOT/src-tauri/generated"
     local notice
-    local rust_notices=(AGPL-3.0.txt THIRD_PARTY_NOTICES.txt README.md)
+    local rust_notices=(AGPL-3.0.txt THIRD_PARTY_NOTICES.txt RUST-STDLIB.html README.md)
     if [[ ! -x "$generated/filen-cli-rs" ]]; then
         print_error "Missing bundled Rust CLI. Build Filen Menubar before running setup."
         return 1
@@ -348,6 +348,7 @@ uninstall() {
         "$RESOURCE_INSTALL_DIR/licenses/filen-cli/runtime.cdx.json" \
         "$RESOURCE_INSTALL_DIR/licenses/filen-cli-rs/AGPL-3.0.txt" \
         "$RESOURCE_INSTALL_DIR/licenses/filen-cli-rs/THIRD_PARTY_NOTICES.txt" \
+        "$RESOURCE_INSTALL_DIR/licenses/filen-cli-rs/RUST-STDLIB.html" \
         "$RESOURCE_INSTALL_DIR/licenses/filen-cli-rs/README.md"; do
         if [ -f "$resource" ]; then
             sudo rm -f "$resource"

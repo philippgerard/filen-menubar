@@ -430,7 +430,7 @@ jobs:
           [[ "$(stat -c %a "$helper")" == 755 ]]
           version="$(cat third-party/filen-cli-rs/VERSION)"
           [[ "$("$helper" --skip-update --no-log-file --config-dir "$root/profile" --version)" == "Filen CLI $version" ]]
-          for notice in AGPL-3.0.txt README.md THIRD_PARTY_NOTICES.txt; do
+          for notice in AGPL-3.0.txt README.md RUST-STDLIB.html THIRD_PARTY_NOTICES.txt; do
             cmp "$root/usr/share/licenses/filen-menubar-bin/filen-cli-rs/$notice" \
               "$root/usr/lib/Filen Menubar/licenses/filen-cli-rs/$notice"
           done

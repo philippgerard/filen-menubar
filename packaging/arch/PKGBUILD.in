@@ -59,7 +59,7 @@ package() {
             return 1
         }
         local notice
-        for notice in AGPL-3.0.txt README.md THIRD_PARTY_NOTICES.txt; do
+        for notice in AGPL-3.0.txt README.md RUST-STDLIB.html THIRD_PARTY_NOTICES.txt; do
             install -Dm644 "$_rust_licenses/$notice" \
                 "${pkgdir}/usr/share/licenses/${pkgname}/filen-cli-rs/$notice"
         done

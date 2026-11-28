@@ -28,7 +28,8 @@ fingerprint() {
 }
 expected="$(fingerprint)"
 if [[ -x "$binary" && -s "$receipt" && -s "$stamp" && "$(<"$stamp")" == "$expected" &&
-      -s "$licenses/AGPL-3.0.txt" && -s "$licenses/THIRD_PARTY_NOTICES.txt" && -s "$licenses/README.md" ]] &&
+      -s "$licenses/AGPL-3.0.txt" && -s "$licenses/THIRD_PARTY_NOTICES.txt" &&
+      -s "$licenses/RUST-STDLIB.html" && -s "$licenses/README.md" ]] &&
     [[ "$("${sha256[@]}" < "$binary" | awk '{print $1}')" == "$(<"$receipt")" ]]; then
     echo "Bundled Rust CLI is already prepared for $(uname -sm)"
     exit 0

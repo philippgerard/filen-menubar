@@ -38,7 +38,7 @@ if not binary.is_file() or binary.is_symlink() or S_IMODE(binary.stat().st_mode)
 licenses = Path(sys.argv[2])
 if not licenses.is_dir() or licenses.stat().st_mode & 0o005 != 0o005:
     sys.exit(f"License directory is inaccessible to desktop users: {licenses}")
-for name in ("AGPL-3.0.txt", "THIRD_PARTY_NOTICES.txt", "README.md"):
+for name in ("AGPL-3.0.txt", "THIRD_PARTY_NOTICES.txt", "RUST-STDLIB.html", "README.md"):
     notice = licenses / name
     if not notice.is_file() or not notice.stat().st_size or not notice.stat().st_mode & 0o004:
         sys.exit(f"Missing or unreadable license file: {notice}")
