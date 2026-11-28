@@ -1,0 +1,31 @@
+name: Announce bundled Rust CLI
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-cli-issue-15-announcement
+  cancel-in-progress: false
+
+jobs:
+  announce:
+    if: github.repository == 'philippgerard/filen-menubar' && !github.event.release.draft && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Notify the Rust CLI issue once the packages are public
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ github.event.release.id }}
+        run: bash scripts/announce-rust-release.sh
