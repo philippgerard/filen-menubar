@@ -4,7 +4,7 @@
 
 Sync a folder with [Filen](https://filen.io) from the macOS menu bar or Linux system tray. See what’s pending, pause syncing, or open Recent Activity to see which files changed.
 
-**Choose your sync backend.** Builds from this revision bundle Classic (the default) and the Rust CLI on Apple silicon macOS and x86_64 Linux. Rust can sync your main folder with your entire Filen drive, respecting your sync mode and ignore rules. [Use Rust for your main sync](#use-rust-for-your-main-sync) or [set up a separate folder pair](#set-up-a-separate-rust-pair).
+**Choose your sync backend.** Filen Menubar bundles Classic (the default) and the Rust CLI on Apple silicon macOS and x86_64 Linux. Rust can sync your main folder with your entire Filen drive, respecting your sync mode and ignore rules. [Compare CPU and memory usage](#classic-vs-rust-benchmark), [use Rust for your main sync](#use-rust-for-your-main-sync), or [set up a separate folder pair](#set-up-a-separate-rust-pair).
 
 ## Screenshots
 
@@ -29,6 +29,22 @@ These macOS previews use synthetic sync activity and filenames.
 - **Bundled Rust sync engine (opt-in)** - [Enable the Rust backend](#optional-rust-cli-beta) for your main sync or a separate folder pair
 - **Logout confirmation** - Prevents accidental logout with a confirmation dialog
 - **Update check** - Manually check GitHub for a newer release from the tray menu
+
+## Classic vs. Rust benchmark
+
+Classic runs its JavaScript sync engine in a private Node.js runtime. Selecting Rust starts a standalone native helper. The Classic runtime and its JavaScript dependencies stay on disk. On an Apple M4 Pro running macOS 27.2.1, the Rust helper used **36 MiB less memory while idle** and completed the measured two-way sync in **2.57 seconds**.
+
+| Sync helper metric | Classic | Rust |
+| --- | ---: | ---: |
+| Time from launch to completed sync, mean | 10.02 s | 2.57 s |
+| CPU time per sync, mean | 0.85 s | 0.49 s |
+| Peak memory during sync | 66.2 MiB | 18.1 MiB |
+| Memory while idle, mean | 46.8 MiB | 10.8 MiB |
+| CPU while idle, percentage of one core | 0.36% | 0.01% |
+
+Filen Menubar v0.1.38 was tested with Classic `v0.0.39-menubar.2` and Rust `0.3.1-menubar.4`. Each run uploaded 17 synthetic files and downloaded 17 others (4.25 MiB each way) using a fresh folder pair. Each engine ran twice, reversing the order for the second runs. SHA-256 checksums verified both copies of every file.
+
+Memory figures use the macOS physical footprint of the sync helper alone. The idle figures cover one 315-second watch per engine after sync. Transfer times include helper startup and network latency, so results can vary with file sizes, folder counts, and connection speed.
 
 ## Requirements
 
