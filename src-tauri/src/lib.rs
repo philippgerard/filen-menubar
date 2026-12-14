@@ -20,7 +20,7 @@ use cli::{CliManager, FilenCliRuntime};
 use config::{CliBackend, Config};
 use credentials::CredentialManager;
 use login::{LoginCommandContext, LoginManager};
-use state::{AppState, StateSnapshot, SyncState};
+use state::{AppState, StateSnapshot, SyncIssue, SyncReason, SyncState};
 use std::sync::Arc;
 use tauri::{path::BaseDirectory, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
@@ -91,7 +91,7 @@ fn apply_state_to_tray(
 ) {
     tray.update_status(&snapshot.sync_state.status_text());
     tray.update_last_synced(format_last_synced(snapshot).as_deref());
-    tray.update_icon(snapshot.sync_state, animation_frame);
+    tray.update_icon(snapshot.sync_state, snapshot.reason, animation_frame);
     tray.update_pending_count(snapshot.pending_count);
     tray.update_current_transfer(snapshot.current_transfer.as_ref());
 }
@@ -237,7 +237,7 @@ async fn status_update_loop(
                     continue;
                 }
                 if is_animated_state(current_snapshot.sync_state) {
-                    tray.update_icon(current_snapshot.sync_state, animation_frame);
+                    tray.update_icon(current_snapshot.sync_state, current_snapshot.reason, animation_frame);
                 }
 
                 // Auto-retry when offline: attempt to reconnect every ~30 seconds
@@ -611,7 +611,13 @@ pub fn run() {
                 );
 
                 // Update app state
-                app_state_for_autostart.set_sync_state(new_state).await;
+                if new_state == SyncState::Error {
+                    app_state_for_autostart
+                        .set_issue(SyncIssue::Error(SyncReason::SessionCheck))
+                        .await;
+                } else {
+                    app_state_for_autostart.set_sync_state(new_state).await;
+                }
                 if let Some(logged_in) = login_state {
                     if logged_in {
                         app_state_for_autostart.set_logged_in(true).await;
@@ -622,8 +628,6 @@ pub fn run() {
                 if let Some(ls) = login_state {
                     tray_for_autostart.set_login_state(Some(ls));
                 }
-                tray_for_autostart.update_status(&new_state.status_text());
-                tray_for_autostart.update_icon(new_state, 0);
 
                 log::info!("Initialization complete, state: {:?}", new_state);
 
@@ -634,10 +638,6 @@ pub fn run() {
                         .await
                     {
                         log::error!("Failed to auto-start sync: {}", e);
-                        let state =
-                            e.start_failure_state(config_for_autostart.rust_migrate_classic_pair);
-                        app_state_for_autostart.set_sync_state(state).await;
-                        tray_for_autostart.update_status(&state.status_text());
                     }
                 }
             });

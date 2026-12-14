@@ -48,7 +48,8 @@ use crate::activity::ActivityHistory;
 use crate::config::Config;
 use crate::error::CliError;
 use crate::state::{
-    AppState, CurrentTransfer, MigrationHoldReason, StorageInfo, SyncState, TransferDirection,
+    AppState, CurrentTransfer, MigrationHoldReason, StorageInfo, SyncIssue, SyncReason, SyncState,
+    TransferDirection,
 };
 use network::is_network_error;
 use std::process::Stdio;
@@ -148,7 +149,12 @@ async fn handle_cli_event(state: &AppState, activity: &ActivityHistory, event: C
                 state.set_sync_state(SyncState::Offline).await;
             } else {
                 log::error!("Sync cycle error: {:?}", error);
-                state.set_sync_state(SyncState::Error).await;
+                state
+                    .set_issue(SyncIssue::Error(SyncReason::from_message(
+                        error_msg,
+                        SyncReason::PassFailed,
+                    )))
+                    .await;
             }
             state.set_pending_count(0).await;
             state.set_current_transfer(None).await;
@@ -472,13 +478,31 @@ struct ProcessGeneration {
     number: u64,
     rust_beta: bool,
     migration: Option<Arc<MigrationReport>>,
-    terminal_failure: Arc<std::sync::OnceLock<SyncState>>,
+    terminal_failure: Arc<std::sync::OnceLock<SyncIssue>>,
 }
 
 impl ProcessGeneration {
     fn is_active(&self) -> bool {
         self.active_generation.load(Ordering::SeqCst) == self.number
     }
+}
+
+fn start_failure(error: &CliError) -> SyncIssue {
+    use std::io::ErrorKind;
+    let reason = match error {
+        CliError::WriterBusy => return SyncIssue::Attention(SyncReason::WriterBusy),
+        CliError::SyncPairs(message) => SyncReason::from_message(message, SyncReason::PairSetup),
+        CliError::Spawn(error) => match error.kind() {
+            ErrorKind::PermissionDenied => SyncReason::PermissionDenied,
+            ErrorKind::NotFound => SyncReason::MissingPath,
+            ErrorKind::StorageFull => SyncReason::StorageFull,
+            ErrorKind::ReadOnlyFilesystem => SyncReason::ReadOnly,
+            ErrorKind::QuotaExceeded => SyncReason::QuotaExceeded,
+            _ => SyncReason::from_message(&error.to_string(), SyncReason::StartFailed),
+        },
+        _ => SyncReason::StartFailed,
+    };
+    SyncIssue::Error(reason)
 }
 
 impl CliManager {
@@ -639,6 +663,33 @@ impl CliManager {
             return Ok(());
         }
 
+        let result = self.prepare_and_start(config, permit, &mut lifecycle).await;
+        // Publish failures before releasing the lifecycle lock, including
+        // automatic retries. A stale attempt must never override a pause.
+        if let Err(error) = &result {
+            if self.permit_is_current(permit) {
+                if config.rust_migrate_classic_pair {
+                    let reason = match error {
+                        CliError::WriterBusy => MigrationHoldReason::Busy,
+                        _ => MigrationHoldReason::Unknown,
+                    };
+                    self.state
+                        .set_sync_state(SyncState::MigrationHeld(reason))
+                        .await;
+                } else {
+                    self.state.set_issue(start_failure(error)).await;
+                }
+            }
+        }
+        result
+    }
+
+    async fn prepare_and_start(
+        &self,
+        config: &Config,
+        permit: SyncStartPermit,
+        lifecycle: &mut CliLifecycle,
+    ) -> Result<(), CliError> {
         if self.runtime.is_rust_beta() != (config.backend == crate::config::CliBackend::Rust) {
             return Err(CliError::SyncPairs(
                 "Selected backend does not match the CLI runtime".into(),
@@ -650,18 +701,10 @@ impl CliManager {
         let lock_path = Config::config_path()
             .map_err(|e| CliError::SyncPairs(e.to_string()))?
             .with_file_name("sync-writer.lock");
-        let writer_lock = match Self::lock_writer(
+        let writer_lock = Self::lock_writer(
             &lock_path,
             self.runtime.is_rust_beta() && config.rust_use_main_pair,
-        ) {
-            Err(error @ CliError::WriterBusy) => {
-                self.state
-                    .set_sync_state(error.start_failure_state(config.rust_migrate_classic_pair))
-                    .await;
-                return Err(error);
-            }
-            result => result?,
-        };
+        )?;
         // Generate syncPairs.json with ignore patterns
         let sync_pairs_path = config.write_sync_pairs().map_err(|e| {
             log::error!("Failed to write sync pairs: {}", e);
@@ -673,7 +716,7 @@ impl CliManager {
             log::info!("Sync start was cancelled before process launch");
             return Ok(());
         }
-        self.start_sync_locked(config, &sync_pairs_path, &mut lifecycle, Some(writer_lock))
+        self.start_sync_locked(config, &sync_pairs_path, lifecycle, Some(writer_lock))
             .await
     }
 
@@ -893,34 +936,43 @@ impl CliManager {
             return;
         };
         let successful_exit = exit.as_ref().is_ok_and(|s| s.success());
-        let usage_error = match exit {
+        let exit_code = match exit {
             Ok(status) => {
                 log::info!("CLI process exited: {status}");
-                generation.rust_beta && status.code() == Some(2)
+                status.code()
             }
             Err(error) => {
                 log::error!("Failed to wait for CLI process: {error}");
-                false
+                None
             }
         };
         // Read the final reason after both pipes have drained. stdout and
         // stderr may arrive in either order even when the child wrote in order.
-        let final_state = if let Some(migration) = &generation.migration {
-            migration.final_state(successful_exit)
-        } else if let Some(reason) = generation.terminal_failure.get() {
-            *reason
-        } else if usage_error {
-            SyncState::AttentionRequired
-        } else if generation.state.get_sync_state().await == SyncState::Offline {
-            SyncState::Offline
-        } else {
-            SyncState::Error
-        };
         if generation.rust_beta {
             generation.state.set_pending_count(0).await;
             generation.state.set_current_transfer(None).await;
         }
-        generation.state.set_sync_state(final_state).await;
+        let state = &generation.state;
+        if let Some(migration) = &generation.migration {
+            state
+                .set_sync_state(migration.final_state(successful_exit))
+                .await;
+        } else if let Some(issue) = generation.terminal_failure.get() {
+            state.set_issue(*issue).await;
+        } else if generation.rust_beta && exit_code == Some(2) {
+            state
+                .set_issue(SyncIssue::Attention(SyncReason::InputRequired))
+                .await;
+        } else if !matches!(
+            state.get_sync_state().await,
+            SyncState::Offline | SyncState::Error
+        ) {
+            // Keep a specific failure already reported by a pass or stderr.
+            let reason = exit_code
+                .map(SyncReason::Exited)
+                .unwrap_or(SyncReason::Stopped);
+            state.set_issue(SyncIssue::Error(reason)).await;
+        }
         let _ = generation.active_generation.compare_exchange(
             generation.number,
             0,
@@ -1052,7 +1104,7 @@ impl CliManager {
         if generation.rust_beta {
             if let Some(reason) = rust_events::terminal_failure(line) {
                 let _ = generation.terminal_failure.set(reason);
-                generation.state.set_sync_state(reason).await;
+                generation.state.set_issue(reason).await;
             } else if is_network_error(line) {
                 generation.state.set_sync_state(SyncState::Offline).await;
             }
@@ -1068,7 +1120,13 @@ impl CliManager {
                     *network_error_detected = true;
                 } else if !*network_error_detected {
                     log::error!("CLI error: {}", msg);
-                    generation.state.set_sync_state(SyncState::Error).await;
+                    generation
+                        .state
+                        .set_issue(SyncIssue::Error(SyncReason::from_message(
+                            &msg,
+                            SyncReason::PassFailed,
+                        )))
+                        .await;
                 }
             }
         } else if is_network_error(line) {
@@ -1078,7 +1136,13 @@ impl CliManager {
         } else if !*network_error_detected
             && (line.to_ascii_lowercase().contains("error") || line.contains("failed"))
         {
-            generation.state.set_sync_state(SyncState::Error).await;
+            generation
+                .state
+                .set_issue(SyncIssue::Error(SyncReason::from_message(
+                    line,
+                    SyncReason::PassFailed,
+                )))
+                .await;
         }
     }
 
@@ -1172,7 +1236,9 @@ mod tests {
     };
     use crate::activity::ActivityHistory;
     use crate::config::Config;
-    use crate::state::{AppState, CurrentTransfer, SyncState, TransferDirection};
+    use crate::state::{
+        AppState, CurrentTransfer, SyncIssue, SyncReason, SyncState, TransferDirection,
+    };
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::Duration;
@@ -1348,6 +1414,46 @@ mod tests {
         assert!(framer.finish().is_none());
     }
 
+    #[test]
+    fn start_failures_report_the_cause_without_exposing_the_command() {
+        use crate::error::CliError;
+        assert_eq!(
+            super::start_failure(&CliError::WriterBusy),
+            SyncIssue::Attention(SyncReason::WriterBusy)
+        );
+        assert_eq!(
+            super::start_failure(&CliError::SyncPairs("invalid pair".into())),
+            SyncIssue::Error(SyncReason::PairSetup)
+        );
+        assert_eq!(
+            super::start_failure(&CliError::Spawn(std::io::Error::from_raw_os_error(
+                libc::EACCES
+            ))),
+            SyncIssue::Error(SyncReason::PermissionDenied)
+        );
+        assert_eq!(
+            super::start_failure(&CliError::Spawn(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "Datenträger voll",
+            ))),
+            SyncIssue::Error(SyncReason::StorageFull)
+        );
+    }
+
+    #[tokio::test]
+    async fn classic_failure_is_cleared_on_success() {
+        let state = AppState::new();
+        let activity = ActivityHistory::in_memory();
+        let rx = state.subscribe();
+        let event = CliEvent::CycleError {
+            error: Some("ENOSPC: write".into()),
+        };
+        handle_cli_event(&state, &activity, event).await;
+        assert_eq!(rx.borrow().reason, Some(SyncReason::StorageFull));
+        handle_cli_event(&state, &activity, CliEvent::CycleSuccess).await;
+        assert_eq!(rx.borrow().reason, None);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn rust_watch_uses_json_and_drains_until_graceful_interrupt() {
@@ -1404,22 +1510,30 @@ while :; do sleep 1; done
     async fn rust_watch_keeps_the_terminal_diagnosis_after_both_pipes_close() {
         use std::os::unix::fs::PermissionsExt;
 
-        for (stderr, code, expected) in [
+        for (stderr, code, expected, reason) in [
             (
                 r#"{"error":{"message":"connection reset by peer","kind":"failure","exitCode":1}}"#,
                 1,
                 SyncState::Offline,
+                None,
             ),
             (
                 r#"{"error":{"message":"Not logged in: Cannot ask for Email","kind":"usage","exitCode":2}}"#,
                 2,
                 SyncState::AttentionRequired,
+                Some(SyncReason::Authentication),
             ),
-            ("argument rejected by clap", 2, SyncState::AttentionRequired),
+            (
+                "argument rejected by clap",
+                2,
+                SyncState::AttentionRequired,
+                Some(SyncReason::InputRequired),
+            ),
             (
                 r#"{"error":{"message":"Permission denied","kind":"failure","exitCode":1}}"#,
                 1,
                 SyncState::Error,
+                Some(SyncReason::PermissionDenied),
             ),
         ] {
             let temp = tempfile::tempdir().unwrap();
@@ -1443,6 +1557,7 @@ while :; do sleep 1; done
                 .await
                 .unwrap();
             assert_eq!(state.get_sync_state().await, expected);
+            assert_eq!(state.subscribe().borrow().reason, reason);
         }
     }
 
@@ -1784,6 +1899,10 @@ exit 23"#,
 
         assert!(!manager.is_running().await);
         assert_eq!(manager.state.get_sync_state().await, SyncState::Error);
+        assert_eq!(
+            manager.state.subscribe().borrow().reason,
+            Some(SyncReason::Exited(23))
+        );
         wait_for_process_exit(pid).await;
         assert!(
             manager.retry_sync_permit().is_some(),

@@ -526,12 +526,25 @@ Configuration is stored in a JSON file:
 
 ### Logging
 
-File logging is disabled by default. When enabled, logs are written to a single file that is overwritten on each app launch:
+When the tray shows **Sync Error** or **Sync needs attention**, the line below
+the status and the tray tooltip explain the cause. The app uses localized
+descriptions, such as **Permission denied**, without displaying raw CLI output.
+If the backend gives no recognizable cause, the tray identifies the failed
+operation or shows its exit code. This works even with file logging turned off.
+
+File logging is disabled by default. To enable it, open **Settings...**, set
+`"loggingEnabled": true` and relaunch Menubar. Set `"logLevel": "debug"` for
+more detail. The current log continues across restarts at these locations.
 
 - **macOS:** `~/Library/Logs/io.filen.menubar/filen.log`
 - **Linux:** `~/.local/share/filen-menubar/logs/filen.log`
 
-To enable logging, add `"loggingEnabled": true` to your config file. You can also set the log level with `"logLevel": "debug"` for more verbose output.
+Menubar keeps **at most 3 MiB** of logs, including the current file. Before a
+new entry would take `filen.log` over 1 MiB, Menubar rotates it to `filen.log.1`
+and keeps one older backup, `filen.log.2`. This also happens during long
+sessions. On upgrade, Menubar keeps the newest 1 MiB of an oversized log.
+Logs may include file paths, ignore rules and CLI diagnostics. Review them
+before sharing.
 
 Access logs via the **"Show Logs..."** menu item, or use the helper script:
 
