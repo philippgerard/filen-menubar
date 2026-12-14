@@ -376,11 +376,15 @@ impl RustSyncEvents {
                         "Rust watch failure {consecutive_failures}: {:?}",
                         text_preview(message, 1024)
                     );
-                    let fallback = SyncReason::from_message(
+                    // A path in the message may itself contain a phrase such
+                    // as "Permission denied". Prefer a specific SDK error kind.
+                    let issue = match SyncReason::from_message(
                         last_error_kind.as_deref().unwrap_or_default(),
                         SyncReason::WatchFailed,
-                    );
-                    let issue = failure(message, fallback);
+                    ) {
+                        SyncReason::WatchFailed => failure(message, SyncReason::WatchFailed),
+                        reason => SyncIssue::Error(reason),
+                    };
                     let issue = match (issue, self.pass_issue) {
                         (
                             SyncIssue::Error(SyncReason::WatchFailed),
@@ -568,6 +572,31 @@ mod tests {
         )
         .await;
         assert_eq!(rx.borrow().reason, Some(SyncReason::QuotaExceeded));
+    }
+
+    #[tokio::test]
+    async fn typed_watch_error_takes_priority_over_words_in_the_path() {
+        let state = AppState::new();
+        let activity = ActivityHistory::in_memory();
+        let mut events = RustSyncEvents::default();
+        for path in ["Permission denied.txt", "network/notes.txt"] {
+            emit(
+                &mut events,
+                &state,
+                &activity,
+                json!({
+                    "event":"watch_status", "state":"running", "consecutive_failures":1,
+                    "last_error":format!("upload failed for {path}"),
+                    "last_error_kind":"MaxStorageReached"
+                }),
+            )
+            .await;
+            assert_eq!(state.get_sync_state().await, SyncState::Error);
+            assert_eq!(
+                state.subscribe().borrow().reason,
+                Some(SyncReason::QuotaExceeded)
+            );
+        }
     }
 
     #[tokio::test]
