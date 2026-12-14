@@ -3,7 +3,8 @@
 `scripts/install-cargo-audit.mjs` builds cargo-audit 0.23.0 from its official
 crates.io archive, verified against the checksum in `source.json`. The checked-in
 `Cargo.lock` replaces the archive's lock before `cargo install --path --locked`.
-It pins rustix 1.1.6, quinn-proto 0.11.19, quinn-udp 0.5.16 and url 2.5.9
+It pins rustix 1.1.6, quinn-proto 0.11.19, quinn-udp 0.5.16, url 2.5.9
+and [serde_json 1.0.157](https://rustsec.org/packages/serde_json.html)
 for their security fixes.
 
 Published rustsec 0.34.1 still requires gix 0.90, which pulls in heapless 0.8
