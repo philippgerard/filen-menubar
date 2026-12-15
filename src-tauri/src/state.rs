@@ -4,6 +4,18 @@ use std::fmt;
 use std::sync::Arc;
 use tokio::sync::{watch, RwLock};
 
+mod reason;
+pub use reason::SyncReason;
+
+/// Keep the reason paired with its severity when a later CLI record or
+/// process exit has to re-publish an earlier failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyncIssue {
+    Error(SyncReason),
+    Attention(SyncReason),
+    Offline,
+}
+
 /// Path-free reasons reported by the one-shot CLI. Unrecognized failures hold sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -378,6 +390,7 @@ impl StorageInfo {
 #[derive(Debug, Clone)]
 pub struct StateSnapshot {
     pub sync_state: SyncState,
+    pub reason: Option<SyncReason>,
     pub pending_count: u32,
     pub current_transfer: Option<CurrentTransfer>,
     /// When the last sync cycle completed successfully
@@ -388,6 +401,7 @@ impl Default for StateSnapshot {
     fn default() -> Self {
         Self {
             sync_state: SyncState::Starting,
+            reason: None,
             pending_count: 0,
             current_transfer: None,
             last_synced: None,
@@ -406,6 +420,7 @@ pub struct AppState {
 #[derive(Debug)]
 struct AppStateInner {
     sync_state: SyncState,
+    reason: Option<SyncReason>,
     storage_info: StorageInfo,
     is_logged_in: bool,
     pending_count: u32,
@@ -419,6 +434,7 @@ impl AppState {
         Self {
             inner: Arc::new(RwLock::new(AppStateInner {
                 sync_state: SyncState::Starting,
+                reason: None,
                 storage_info: StorageInfo::default(),
                 is_logged_in: false,
                 pending_count: 0,
@@ -432,7 +448,7 @@ impl AppState {
     /// Subscribe to state changes.
     ///
     /// Returns a watch receiver that will be notified whenever
-    /// sync_state, pending_count, or current_transfer changes.
+    /// the sync state, reason, pending count, current transfer or last sync time changes.
     /// The receiver can use `changed().await` to wait for updates.
     pub fn subscribe(&self) -> watch::Receiver<StateSnapshot> {
         self.notify_tx.subscribe()
@@ -442,12 +458,12 @@ impl AppState {
     fn notify(&self, inner: &AppStateInner) {
         let snapshot = StateSnapshot {
             sync_state: inner.sync_state,
+            reason: inner.reason,
             pending_count: inner.pending_count,
             current_transfer: inner.current_transfer.clone(),
             last_synced: inner.last_synced.clone(),
         };
-        // Ignore send errors (no receivers)
-        let _ = self.notify_tx.send(snapshot);
+        self.notify_tx.send_replace(snapshot);
     }
 
     pub async fn get_sync_state(&self) -> SyncState {
@@ -458,10 +474,37 @@ impl AppState {
     ///
     /// Prefer using `transition_to()` for validated state changes with logging.
     pub async fn set_sync_state(&self, state: SyncState) {
+        self.set_sync_status(state, None).await;
+    }
+
+    pub(crate) async fn set_issue(&self, issue: SyncIssue) {
+        match issue {
+            SyncIssue::Error(reason) => self.set_sync_status(SyncState::Error, Some(reason)).await,
+            SyncIssue::Attention(reason) => {
+                self.set_sync_status(SyncState::AttentionRequired, Some(reason))
+                    .await
+            }
+            SyncIssue::Offline => self.set_sync_state(SyncState::Offline).await,
+        }
+    }
+
+    /// Publish the state and its diagnosis together, including changes to just
+    /// the cause. Never carry a previous pass's reason into a new state.
+    async fn set_sync_status(&self, state: SyncState, reason: Option<SyncReason>) {
         let mut inner = self.inner.write().await;
-        if inner.sync_state != state {
+        if inner.sync_state != state || inner.reason != reason {
             log::debug!("State change: {:?} -> {:?}", inner.sync_state, state);
+            match (state, reason) {
+                (SyncState::Error, Some(reason)) => log::error!("Sync error: {reason:?}"),
+                (SyncState::AttentionRequired, Some(reason)) => {
+                    log::warn!("Sync needs attention: {reason:?}")
+                }
+                (SyncState::Offline, _) => log::warn!("Sync offline due to a network error"),
+                (SyncState::MigrationHeld(reason), _) => log::warn!("Migration held: {reason:?}"),
+                _ => {}
+            }
             inner.sync_state = state;
+            inner.reason = reason;
             self.notify(&inner);
         }
     }
@@ -493,6 +536,7 @@ impl AppState {
 
         log::info!("State transition: {:?} -> {:?}", current, validated);
         inner.sync_state = validated;
+        inner.reason = None;
         self.notify(&inner);
 
         Ok(validated)
@@ -524,6 +568,7 @@ impl AppState {
         }
 
         inner.sync_state = new_state;
+        inner.reason = None;
         self.notify(&inner);
     }
 
@@ -547,6 +592,7 @@ impl AppState {
         inner.is_logged_in = logged_in;
         if !logged_in {
             inner.sync_state = SyncState::NotLoggedIn;
+            inner.reason = None;
             self.notify(&inner);
         }
     }
@@ -1013,6 +1059,30 @@ mod tests {
     }
 
     // ==================== Watch channel tests ====================
+
+    #[tokio::test]
+    async fn reason_changes_notify_without_changing_status_and_clear_on_recovery() {
+        let state = AppState::new();
+        let mut rx = state.subscribe();
+        for reason in [SyncReason::PermissionDenied, SyncReason::StorageFull] {
+            state.set_issue(SyncIssue::Error(reason)).await;
+            assert!(rx.has_changed().unwrap());
+            let snapshot = rx.borrow_and_update();
+            assert_eq!(snapshot.sync_state, SyncState::Error);
+            assert_eq!(snapshot.reason, Some(reason));
+        }
+        state.set_pending_count(4).await;
+        assert_eq!(rx.borrow().reason, Some(SyncReason::StorageFull));
+        assert!(state.transition_to(SyncState::Synced).await.is_err());
+        assert_eq!(rx.borrow().reason, Some(SyncReason::StorageFull));
+        state.transition_to(SyncState::Scanning).await.unwrap();
+        assert_eq!(rx.borrow().reason, None);
+        state
+            .set_issue(SyncIssue::Attention(SyncReason::Conflict))
+            .await;
+        state.set_logged_in(false).await;
+        assert_eq!(rx.borrow().reason, None);
+    }
 
     #[tokio::test]
     async fn test_subscribe_receives_initial_state() {

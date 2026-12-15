@@ -259,7 +259,7 @@ cp -R "${sdk_source_dir}/dist" "${source_dir}/node_modules/@filen/sdk/dist"
         --metafile=dist/filen-cli.meta.json
 )
 install -m 0644 "$keyring_lock_file" "${keyring_source_dir}/Cargo.lock"
-[[ "$(hash_file "${keyring_source_dir}/Cargo.lock")" == "439eb2571ec70c037ff2a4522a8ae7143c0a8ec617cc4970e8ff94c7d1a3d491" ]]
+[[ "$(hash_file "${keyring_source_dir}/Cargo.lock")" == "f193730199a9d8a09fba71b5ee09367a67478e81a818e9dc0711f534b0ab5e7d" ]]
 
 keyring_target_dir="${build_root}/keyring-target"
 (

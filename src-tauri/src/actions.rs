@@ -103,9 +103,6 @@ async fn start_authenticated_sync(ctx: &ActionContext<'_>) {
 
     if let Err(error) = ctx.cli_manager.start_sync(ctx.config).await {
         log::error!("Failed to start sync: {error}");
-        let state = error.start_failure_state(ctx.config.rust_migrate_classic_pair);
-        ctx.app_state.set_sync_state(state).await;
-        ctx.tray.update_status(&state.status_text());
     }
 }
 
@@ -189,9 +186,6 @@ pub async fn toggle_pause(ctx: &ActionContext<'_>) {
                 .await;
             if let Err(error) = ctx.cli_manager.start_sync(ctx.config).await {
                 log::error!("Failed to start migration preparation: {error}");
-                ctx.app_state
-                    .set_sync_state(error.start_failure_state(true))
-                    .await;
             }
         }
         return;
@@ -201,9 +195,6 @@ pub async fn toggle_pause(ctx: &ActionContext<'_>) {
         ctx.app_state.set_sync_state(SyncState::Scanning).await;
         if let Err(e) = ctx.cli_manager.start_sync(ctx.config).await {
             log::error!("Failed to resume sync: {}", e);
-            ctx.app_state
-                .set_sync_state(e.start_failure_state(false))
-                .await;
         }
     } else {
         log::info!("Pause requested");

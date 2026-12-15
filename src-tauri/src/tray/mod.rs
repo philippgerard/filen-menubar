@@ -12,7 +12,7 @@ mod macos;
 #[cfg(target_os = "linux")]
 mod linux;
 
-use crate::state::{CurrentTransfer, SyncState};
+use crate::state::{CurrentTransfer, SyncReason, SyncState};
 
 // ==================== Shared Helper Functions ====================
 
@@ -32,6 +32,7 @@ pub fn get_animated_dots(animation_frame: u8) -> &'static str {
 ///
 /// This is the text displayed below the status line in the tray menu,
 /// showing either:
+/// - The reason for a sync failure or a pass requiring attention
 /// - "No internet connection" when offline
 /// - "Syncing is paused" when paused
 /// - Animated dots during scanning/starting
@@ -39,6 +40,7 @@ pub fn get_animated_dots(animation_frame: u8) -> &'static str {
 /// - "Up to date" when synced (with the last sync time when known)
 pub fn get_pending_text(
     sync_state: SyncState,
+    reason: Option<SyncReason>,
     pending_count: u32,
     animation_frame: u8,
     last_synced: Option<&str>,
@@ -50,6 +52,16 @@ pub fn get_pending_text(
             return rust_i18n::t!("menu.migration_prepared_hint").to_string()
         }
         SyncState::MigrationHeld(reason) => return reason.hint(),
+        SyncState::Error => {
+            return reason
+                .map(SyncReason::hint)
+                .unwrap_or_else(|| rust_i18n::t!("sync_reason.unknown").to_string())
+        }
+        SyncState::AttentionRequired => {
+            return reason
+                .map(SyncReason::hint)
+                .unwrap_or_else(|| rust_i18n::t!("menu.review_sync").to_string())
+        }
         _ => {}
     }
     // For Offline state, show "No internet connection"
@@ -57,14 +69,8 @@ pub fn get_pending_text(
         return rust_i18n::t!("menu.no_internet").to_string();
     }
 
-    if sync_state == SyncState::AttentionRequired {
-        return rust_i18n::t!("menu.review_sync").to_string();
-    }
     if sync_state == SyncState::CliNotFound {
         return rust_i18n::t!("menu.reinstall_backend").to_string();
-    }
-    if sync_state == SyncState::Error {
-        return sync_state.status_text();
     }
 
     // Paused: make it clear that nothing is being synced right now
@@ -92,6 +98,17 @@ pub fn get_pending_text(
         }
     } else {
         rust_i18n::t!("menu.up_to_date").to_string()
+    }
+}
+
+/// A failed pass can still have pending operations. Show the failure first.
+fn tooltip_title(sync_state: SyncState, pending_count: u32) -> String {
+    if pending_count == 0 || sync_state.is_error() {
+        rust_i18n::t!("tooltip.status", status = sync_state.status_text()).to_string()
+    } else if pending_count == 1 {
+        rust_i18n::t!("tooltip.syncing_file").to_string()
+    } else {
+        rust_i18n::t!("tooltip.syncing_files", count = pending_count).to_string()
     }
 }
 
@@ -159,9 +176,9 @@ pub enum TrayAction {
 
 /// Platform-agnostic tray interface
 pub trait TrayInterface: Send + Sync {
-    /// Update the tray icon based on sync state
+    /// Update the tray icon and the reason shown below the status line.
     /// `animation_frame` is used to animate loading indicators (cycles 0, 1, 2)
-    fn update_icon(&self, state: SyncState, animation_frame: u8);
+    fn update_icon(&self, state: SyncState, reason: Option<SyncReason>, animation_frame: u8);
 
     /// Update the status text in the menu
     fn update_status(&self, text: &str);
@@ -223,15 +240,38 @@ mod tests {
             Some(true)
         ));
         assert_eq!(
-            get_pending_text(SyncState::AttentionRequired, 0, 0, None),
+            get_pending_text(SyncState::AttentionRequired, None, 0, 0, None),
             rust_i18n::t!("menu.review_sync").to_string()
         );
     }
 
     #[test]
+    fn sync_reason_takes_priority_over_remaining_work_and_last_sync_time() {
+        let reason = SyncReason::PermissionDenied;
+        for state in [SyncState::Error, SyncState::AttentionRequired] {
+            assert_eq!(
+                get_pending_text(state, Some(reason), 3, 0, Some("14:23")),
+                reason.hint()
+            );
+            assert!(tooltip_title(state, 3).contains(&state.status_text()));
+        }
+        assert_eq!(
+            get_pending_text(SyncState::Synced, Some(reason), 0, 0, Some("14:23")),
+            get_pending_text(SyncState::Synced, None, 0, 0, Some("14:23"))
+        );
+    }
+
+    #[test]
+    fn missing_reason_has_a_fallback_distinct_from_the_status() {
+        let text = get_pending_text(SyncState::Error, None, 0, 0, None);
+        assert_eq!(text, rust_i18n::t!("sync_reason.unknown"));
+        assert_ne!(text, SyncState::Error.status_text());
+    }
+
+    #[test]
     fn missing_backend_suggests_reinstalling_menubar() {
         assert_eq!(
-            get_pending_text(SyncState::CliNotFound, 0, 0, None),
+            get_pending_text(SyncState::CliNotFound, None, 0, 0, None),
             rust_i18n::t!("menu.reinstall_backend").to_string()
         );
     }
@@ -239,31 +279,31 @@ mod tests {
     #[test]
     fn test_get_pending_text_offline() {
         rust_i18n::set_locale("en");
-        let text = get_pending_text(SyncState::Offline, 5, 0, None);
+        let text = get_pending_text(SyncState::Offline, None, 5, 0, None);
         // Should show offline message regardless of pending count
         assert!(!text.contains("5"));
     }
 
     #[test]
     fn test_get_pending_text_scanning_shows_dots() {
-        let text = get_pending_text(SyncState::Scanning, 0, 0, None);
+        let text = get_pending_text(SyncState::Scanning, None, 0, 0, None);
         assert_eq!(text, ".");
-        let text = get_pending_text(SyncState::Scanning, 0, 1, None);
+        let text = get_pending_text(SyncState::Scanning, None, 0, 1, None);
         assert_eq!(text, "..");
-        let text = get_pending_text(SyncState::Scanning, 0, 2, None);
+        let text = get_pending_text(SyncState::Scanning, None, 0, 2, None);
         assert_eq!(text, "...");
     }
 
     #[test]
     fn test_get_pending_text_starting_shows_dots() {
-        let text = get_pending_text(SyncState::Starting, 0, 0, None);
+        let text = get_pending_text(SyncState::Starting, None, 0, 0, None);
         assert_eq!(text, ".");
     }
 
     #[test]
     fn test_get_pending_text_synced_zero_files() {
         rust_i18n::set_locale("en");
-        let text = get_pending_text(SyncState::Synced, 0, 0, None);
+        let text = get_pending_text(SyncState::Synced, None, 0, 0, None);
         // Should show "up to date" message
         assert!(!text.contains("remaining"));
     }
@@ -271,14 +311,14 @@ mod tests {
     #[test]
     fn test_get_pending_text_synced_shows_last_synced_time() {
         rust_i18n::set_locale("en");
-        let text = get_pending_text(SyncState::Synced, 0, 0, Some("14:23"));
+        let text = get_pending_text(SyncState::Synced, None, 0, 0, Some("14:23"));
         assert!(text.contains("14:23"));
     }
 
     #[test]
     fn test_get_pending_text_paused_shows_hint() {
         rust_i18n::set_locale("en");
-        let text = get_pending_text(SyncState::Paused, 0, 0, None);
+        let text = get_pending_text(SyncState::Paused, None, 0, 0, None);
         assert!(!text.is_empty());
         assert!(!text.contains("remaining"));
     }
@@ -286,7 +326,7 @@ mod tests {
     #[test]
     fn test_get_pending_text_syncing_with_files() {
         rust_i18n::set_locale("en");
-        let text = get_pending_text(SyncState::Syncing, 5, 0, None);
+        let text = get_pending_text(SyncState::Syncing, None, 5, 0, None);
         // Should contain some indication of files remaining
         assert!(!text.is_empty());
     }
@@ -313,12 +353,12 @@ mod tests {
         }
         assert!(!pause_resume_enabled(SyncState::MigrationPrepared, None));
         assert_eq!(
-            get_pending_text(held, 0, 0, None),
+            get_pending_text(held, None, 0, 0, None),
             MigrationHoldReason::Verification.hint()
         );
         assert_ne!(
-            get_pending_text(SyncState::MigrationPrepared, 0, 0, None),
-            get_pending_text(SyncState::Synced, 0, 0, None)
+            get_pending_text(SyncState::MigrationPrepared, None, 0, 0, None),
+            get_pending_text(SyncState::Synced, None, 0, 0, None)
         );
     }
 

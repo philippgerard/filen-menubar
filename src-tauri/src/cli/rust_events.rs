@@ -1,8 +1,8 @@
 //! JSON Lines emitted by `filen-cli-rs 0.3.1 --json sync` for the single configured pair.
 
-use super::{is_network_error, update_transfer, TransferData};
+use super::{is_network_error, text_preview, update_transfer, TransferData};
 use crate::activity::ActivityHistory;
-use crate::state::{AppState, SyncState, TransferDirection};
+use crate::state::{AppState, SyncIssue, SyncReason, SyncState, TransferDirection};
 use serde::{de::IgnoredAny, Deserialize};
 
 #[derive(Deserialize)]
@@ -39,8 +39,12 @@ enum Event {
     PassFailed {
         error: String,
     },
-    ResolveFailed,
-    Refused,
+    ResolveFailed {
+        message: Option<String>,
+    },
+    Refused {
+        reason: Option<String>,
+    },
     Interrupted,
     Conflict,
     DeletionsHeld,
@@ -86,33 +90,49 @@ struct Report {
 }
 
 impl Report {
-    fn issue(&self) -> Option<SyncState> {
+    fn issue(&self) -> Option<SyncIssue> {
         if !self.errors.is_empty() {
-            return Some(if self.errors.iter().all(|error| is_network_error(error)) {
-                SyncState::Offline
-            } else {
-                SyncState::Error
-            });
+            // A summary may start with a generic wrapper or a network failure
+            // and include the actionable file error later.
+            let mut issue = SyncIssue::Offline;
+            for error in &self.errors {
+                if !is_network_error(error) {
+                    let reason = SyncReason::from_message(error, SyncReason::PassFailed);
+                    issue = SyncIssue::Error(reason);
+                    if reason != SyncReason::PassFailed {
+                        break;
+                    }
+                }
+            }
+            return Some(issue);
         }
         if self.interrupted > 0 {
-            return Some(SyncState::Error);
+            return Some(SyncIssue::Error(SyncReason::Interrupted));
         }
-        (self.paused
-            || self.held_deletions > 0
-            || !self.conflicts.is_empty()
-            || !self.unsyncable.is_empty()
-            || !self.moved_aside.is_empty())
-        .then_some(SyncState::AttentionRequired)
+        let reason = if self.paused {
+            SyncReason::Paused
+        } else if self.held_deletions > 0 {
+            SyncReason::DeletionsHeld
+        } else if !self.conflicts.is_empty() {
+            SyncReason::Conflict
+        } else if !self.unsyncable.is_empty() {
+            SyncReason::Unsyncable
+        } else if !self.moved_aside.is_empty() {
+            SyncReason::MovedAside
+        } else {
+            return None;
+        };
+        Some(SyncIssue::Attention(reason))
     }
 }
 
-fn failure_state(message: &str) -> SyncState {
+fn failure(message: &str, fallback: SyncReason) -> SyncIssue {
     if message.contains("of kind Unauthenticated") {
-        SyncState::AttentionRequired
+        SyncIssue::Attention(SyncReason::Authentication)
     } else if is_network_error(message) {
-        SyncState::Offline
+        SyncIssue::Offline
     } else {
-        SyncState::Error
+        SyncIssue::Error(SyncReason::from_message(message, fallback))
     }
 }
 
@@ -131,32 +151,40 @@ struct Failure {
     exit_code: i32,
 }
 
-pub(super) fn terminal_failure(line: &str) -> Option<SyncState> {
+pub(super) fn terminal_failure(line: &str) -> Option<SyncIssue> {
     let error = serde_json::from_str::<FailureEnvelope>(line).ok()?.error;
     if error.kind == "usage" || error.exit_code == 2 {
-        return Some(SyncState::AttentionRequired);
+        return Some(SyncIssue::Attention(SyncReason::from_message(
+            &error.message,
+            SyncReason::InputRequired,
+        )));
     }
-    Some(failure_state(&error.message))
+    Some(failure(&error.message, SyncReason::Exited(error.exit_code)))
 }
 
 #[derive(Default)]
 pub(super) struct RustSyncEvents {
     // A refusal is emitted separately and omitted from pass_completed.
-    pass_issue: Option<SyncState>,
-    watch_needs_attention: bool,
+    pass_issue: Option<SyncIssue>,
+    watch_issue: Option<SyncReason>,
 }
 
 impl RustSyncEvents {
-    async fn mark_issue(&mut self, state: &AppState, issue: SyncState) {
+    async fn mark_issue(&mut self, state: &AppState, issue: SyncIssue) {
         // A held path must not hide a failed transfer in the same pass.
         let issue = match (self.pass_issue, issue) {
-            (Some(SyncState::Error), _) => SyncState::Error,
-            (Some(SyncState::Offline), SyncState::AttentionRequired) => SyncState::Offline,
+            (
+                Some(previous @ SyncIssue::Error(_)),
+                SyncIssue::Offline
+                | SyncIssue::Attention(_)
+                | SyncIssue::Error(SyncReason::PassFailed | SyncReason::ActionFailed),
+            ) => previous,
+            (Some(SyncIssue::Offline), SyncIssue::Attention(_)) => SyncIssue::Offline,
             (_, issue) => issue,
         };
         self.pass_issue = Some(issue);
         state.set_current_transfer(None).await;
-        state.set_sync_state(issue).await;
+        state.set_issue(issue).await;
     }
 
     pub(super) async fn record(
@@ -170,7 +198,8 @@ impl RustSyncEvents {
             _ => {
                 log::warn!("Incomplete or invalid Rust CLI sync record");
                 if let Some(state) = state {
-                    self.mark_issue(state, SyncState::Error).await;
+                    self.mark_issue(state, SyncIssue::Error(SyncReason::InvalidRecord))
+                        .await;
                 }
                 return;
             }
@@ -246,15 +275,43 @@ impl RustSyncEvents {
                     state.set_current_transfer(None).await;
                 }
             }
-            Event::PassFailed { error } | Event::ActionFailed { error } => {
-                log::warn!("Rust CLI sync failed: {error}");
-                self.mark_issue(state, failure_state(&error)).await;
+            Event::PassFailed { error } => {
+                log::warn!("Rust CLI sync failed: {:?}", text_preview(&error, 1024));
+                self.mark_issue(state, failure(&error, SyncReason::PassFailed))
+                    .await;
             }
-            Event::ResolveFailed | Event::Refused | Event::Interrupted => {
-                self.mark_issue(state, SyncState::Error).await
+            Event::ActionFailed { error } => {
+                log::warn!("Rust CLI action failed: {:?}", text_preview(&error, 1024));
+                self.mark_issue(state, failure(&error, SyncReason::ActionFailed))
+                    .await;
             }
-            Event::Conflict | Event::DeletionsHeld | Event::MovedAside => {
-                self.mark_issue(state, SyncState::AttentionRequired).await
+            Event::ResolveFailed { message } => {
+                let error = message.as_deref().unwrap_or_default();
+                log::debug!("Rust CLI resolve failed: {:?}", text_preview(error, 1024));
+                let reason = SyncReason::from_message(error, SyncReason::ResolveFailed);
+                self.mark_issue(state, SyncIssue::Error(reason)).await;
+            }
+            Event::Refused { reason } => {
+                let message = reason.as_deref().unwrap_or_default();
+                log::debug!("Rust CLI refusal: {:?}", text_preview(message, 1024));
+                let reason = SyncReason::from_message(message, SyncReason::Refused);
+                self.mark_issue(state, SyncIssue::Error(reason)).await;
+            }
+            Event::Interrupted => {
+                self.mark_issue(state, SyncIssue::Error(SyncReason::Interrupted))
+                    .await
+            }
+            Event::Conflict => {
+                self.mark_issue(state, SyncIssue::Attention(SyncReason::Conflict))
+                    .await
+            }
+            Event::DeletionsHeld => {
+                self.mark_issue(state, SyncIssue::Attention(SyncReason::DeletionsHeld))
+                    .await
+            }
+            Event::MovedAside => {
+                self.mark_issue(state, SyncIssue::Attention(SyncReason::MovedAside))
+                    .await
             }
             Event::PassCompleted(report) => {
                 log::info!(
@@ -274,12 +331,15 @@ impl RustSyncEvents {
                 );
                 state.set_pending_count(0).await;
                 state.set_current_transfer(None).await;
+                if let Some(error) = report.errors.first() {
+                    log::debug!("First Rust pass error: {:?}", text_preview(error, 1024));
+                }
                 if let Some(issue) = report.issue() {
                     self.mark_issue(state, issue).await;
                 } else if let Some(issue) = self.pass_issue {
-                    state.set_sync_state(issue).await;
-                } else if self.watch_needs_attention {
-                    state.set_sync_state(SyncState::AttentionRequired).await;
+                    state.set_issue(issue).await;
+                } else if let Some(reason) = self.watch_issue {
+                    state.set_issue(SyncIssue::Attention(reason)).await;
                 } else {
                     state.set_last_synced_now().await;
                     state.set_sync_state(SyncState::Synced).await;
@@ -293,20 +353,50 @@ impl RustSyncEvents {
                 local_events_degraded,
                 remote_events_degraded,
             } => {
-                self.watch_needs_attention = watch != "running"
-                    || local_events_degraded.is_some()
-                    || remote_events_degraded.is_some();
+                self.watch_issue = if watch == "paused" {
+                    Some(SyncReason::Paused)
+                } else if local_events_degraded.is_some() {
+                    Some(SyncReason::LocalWatch)
+                } else if remote_events_degraded.is_some() {
+                    Some(SyncReason::RemoteWatch)
+                } else if watch != "running" {
+                    Some(SyncReason::WatchFailed)
+                } else {
+                    None
+                };
                 if last_error_kind.as_deref() == Some("Unauthenticated") {
                     // The watch supplies the typed cause after the less specific pass_failed.
-                    self.pass_issue = Some(SyncState::AttentionRequired);
+                    let issue = SyncIssue::Attention(SyncReason::Authentication);
+                    self.pass_issue = Some(issue);
                     state.set_current_transfer(None).await;
-                    state.set_sync_state(SyncState::AttentionRequired).await;
+                    state.set_issue(issue).await;
                 } else if consecutive_failures > 0 {
+                    let message = last_error.as_deref().unwrap_or_default();
+                    log::debug!(
+                        "Rust watch failure {consecutive_failures}: {:?}",
+                        text_preview(message, 1024)
+                    );
+                    // A path in the message may itself contain a phrase such
+                    // as "Permission denied". Prefer a specific SDK error kind.
+                    let issue = match SyncReason::from_message(
+                        last_error_kind.as_deref().unwrap_or_default(),
+                        SyncReason::WatchFailed,
+                    ) {
+                        SyncReason::WatchFailed => failure(message, SyncReason::WatchFailed),
+                        reason => SyncIssue::Error(reason),
+                    };
+                    let issue = match (issue, self.pass_issue) {
+                        (
+                            SyncIssue::Error(SyncReason::WatchFailed),
+                            Some(previous @ SyncIssue::Error(_)),
+                        ) => previous,
+                        (issue, _) => issue,
+                    };
+                    state.set_issue(issue).await;
+                } else if let Some(reason) = self.watch_issue {
                     state
-                        .set_sync_state(failure_state(last_error.as_deref().unwrap_or("")))
+                        .set_issue(self.pass_issue.unwrap_or(SyncIssue::Attention(reason)))
                         .await;
-                } else if self.watch_needs_attention {
-                    state.set_sync_state(SyncState::AttentionRequired).await;
                 }
             }
             Event::Other | Event::Scanning | Event::AwaitingRemote => {}
@@ -414,14 +504,166 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_action_keeps_its_cause_through_the_summary_until_retry() {
+        let state = AppState::new();
+        let activity = ActivityHistory::in_memory();
+        let mut events = RustSyncEvents::default();
+        let rx = state.subscribe();
+        let mut summary = clean_pass();
+        summary["errors"] = json!(["one operation failed"]);
+        for event in [
+            json!({"event":"action_failed","error":"EACCES: /private/path\nuser@example.org"}),
+            json!({"event":"action_failed","error":"another operation failed"}),
+            json!({"event":"deletions_held"}),
+            summary,
+            json!({"event":"watch_status","state":"running","consecutive_failures":0,"local_events_degraded":"unavailable"}),
+            json!({"event":"watch_status","state":"running","consecutive_failures":1}),
+        ] {
+            emit(&mut events, &state, &activity, event).await;
+            assert_eq!(rx.borrow().sync_state, SyncState::Error);
+            assert_eq!(rx.borrow().reason, Some(SyncReason::PermissionDenied));
+        }
+        emit(
+            &mut events,
+            &state,
+            &activity,
+            json!({"event":"pass_started"}),
+        )
+        .await;
+        assert_eq!(rx.borrow().reason, None);
+        emit(&mut events, &state, &activity, clean_pass()).await;
+        assert_eq!(rx.borrow().sync_state, SyncState::Synced);
+        assert_eq!(rx.borrow().reason, None);
+    }
+
+    #[tokio::test]
+    async fn report_and_watch_only_errors_have_specific_causes() {
+        let state = AppState::new();
+        let activity = ActivityHistory::in_memory();
+        let mut events = RustSyncEvents::default();
+        let rx = state.subscribe();
+        let mut summary = clean_pass();
+        summary["errors"] = json!([
+            "connection reset",
+            "unknown failure",
+            "No space left on device"
+        ]);
+        emit(&mut events, &state, &activity, summary).await;
+        assert_eq!(rx.borrow().reason, Some(SyncReason::StorageFull));
+        emit(
+            &mut events,
+            &state,
+            &activity,
+            json!({
+                "event":"watch_status", "state":"running", "consecutive_failures":1,
+                "last_error":"database is locked"
+            }),
+        )
+        .await;
+        assert_eq!(rx.borrow().reason, Some(SyncReason::DatabaseLocked));
+        emit(
+            &mut events,
+            &state,
+            &activity,
+            json!({
+                "event":"watch_status", "state":"running", "consecutive_failures":2,
+                "last_error":"operation failed", "last_error_kind":"MaxStorageReached"
+            }),
+        )
+        .await;
+        assert_eq!(rx.borrow().reason, Some(SyncReason::QuotaExceeded));
+    }
+
+    #[tokio::test]
+    async fn typed_watch_error_takes_priority_over_words_in_the_path() {
+        let state = AppState::new();
+        let activity = ActivityHistory::in_memory();
+        let mut events = RustSyncEvents::default();
+        for path in ["Permission denied.txt", "network/notes.txt"] {
+            emit(
+                &mut events,
+                &state,
+                &activity,
+                json!({
+                    "event":"watch_status", "state":"running", "consecutive_failures":1,
+                    "last_error":format!("upload failed for {path}"),
+                    "last_error_kind":"MaxStorageReached"
+                }),
+            )
+            .await;
+            assert_eq!(state.get_sync_state().await, SyncState::Error);
+            assert_eq!(
+                state.subscribe().borrow().reason,
+                Some(SyncReason::QuotaExceeded)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn storage_halts_distinguish_local_disk_space_from_remote_quota() {
+        for (error, kind, expected) in [
+            (
+                "the local disk is full: no further downloads were started this pass",
+                "IO",
+                SyncReason::StorageFull,
+            ),
+            (
+                "the account's storage is full: no further uploads were started this pass",
+                "MaxStorageReached",
+                SyncReason::QuotaExceeded,
+            ),
+        ] {
+            let state = AppState::new();
+            let activity = ActivityHistory::in_memory();
+            let mut events = RustSyncEvents::default();
+            let mut summary = clean_pass();
+            summary["errors"] = json!([error]);
+            let watch = json!({"event":"watch_status","state":"running","consecutive_failures":1,
+                               "last_error_kind":kind,"last_error":error});
+            for record in [summary, watch] {
+                emit(&mut events, &state, &activity, record).await;
+                assert_eq!(state.subscribe().borrow().reason, Some(expected));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn paused_watcher_identifies_the_pair_as_paused() {
+        let state = AppState::new();
+        let activity = ActivityHistory::in_memory();
+        let mut events = RustSyncEvents::default();
+        emit(
+            &mut events,
+            &state,
+            &activity,
+            json!({
+                "event":"watch_status","state":"paused","consecutive_failures":0
+            }),
+        )
+        .await;
+        assert_eq!(state.get_sync_state().await, SyncState::AttentionRequired);
+        assert_eq!(state.subscribe().borrow().reason, Some(SyncReason::Paused));
+    }
+
+    #[tokio::test]
     async fn refusal_or_corrupt_record_blocks_success_until_the_next_pass() {
         let state = AppState::new();
         let activity = ActivityHistory::in_memory();
         let mut events = RustSyncEvents::default();
-        for record in [
-            Some(r#"{"event":"refused","reason":"unsafe root"}"#),
-            Some(r#"{"event":"pass_completed"}"#),
-            None,
+        for (record, reason) in [
+            (
+                Some(r#"{"event":"resolve_failed","path":"x","message":"Permission denied"}"#),
+                SyncReason::PermissionDenied,
+            ),
+            (
+                Some(r#"{"event":"refused","reason":"unsafe root"}"#),
+                SyncReason::UnsafeRoot,
+            ),
+            (
+                Some(r#"{"event":"pass_completed"}"#),
+                SyncReason::InvalidRecord,
+            ),
+            (None, SyncReason::InvalidRecord),
         ] {
             emit(
                 &mut events,
@@ -433,6 +675,7 @@ mod tests {
             events.record(Some(&state), &activity, record).await;
             emit(&mut events, &state, &activity, clean_pass()).await;
             assert_eq!(state.get_sync_state().await, SyncState::Error);
+            assert_eq!(state.subscribe().borrow().reason, Some(reason));
             assert!(state.get_last_synced().await.is_none());
         }
         emit(
@@ -460,6 +703,10 @@ mod tests {
         .await;
         emit(&mut events, &state, &activity, json!({"event":"watch_status","state":"running","last_error_kind":"Unauthenticated","consecutive_failures":1})).await;
         assert_eq!(state.get_sync_state().await, SyncState::AttentionRequired);
+        assert_eq!(
+            state.subscribe().borrow().reason,
+            Some(SyncReason::Authentication)
+        );
     }
 
     #[tokio::test]
@@ -477,6 +724,10 @@ mod tests {
         emit(&mut events,&state,&activity,json!({"event":"watch_status","state":"running","consecutive_failures":0,"local_events_degraded":"unavailable"})).await;
         emit(&mut events, &state, &activity, clean_pass()).await;
         assert_eq!(state.get_sync_state().await, SyncState::AttentionRequired);
+        assert_eq!(
+            state.subscribe().borrow().reason,
+            Some(SyncReason::LocalWatch)
+        );
         assert!(state.get_last_synced().await.is_none());
     }
 }

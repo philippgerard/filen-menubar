@@ -80,18 +80,6 @@ pub enum CliError {
     SyncPairs(String),
 }
 
-impl CliError {
-    pub(crate) fn start_failure_state(&self, migration: bool) -> crate::state::SyncState {
-        use crate::state::{MigrationHoldReason, SyncState};
-        match (self, migration) {
-            (Self::WriterBusy, true) => SyncState::MigrationHeld(MigrationHoldReason::Busy),
-            (_, true) => SyncState::MigrationHeld(MigrationHoldReason::Unknown),
-            (Self::WriterBusy, false) => SyncState::AttentionRequired,
-            _ => SyncState::Error,
-        }
-    }
-}
-
 impl From<std::io::Error> for CliError {
     fn from(err: std::io::Error) -> Self {
         CliError::Spawn(err)

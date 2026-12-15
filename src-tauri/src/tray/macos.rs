@@ -1,10 +1,10 @@
 //! macOS tray implementation using Tauri's TrayIcon
 
 use super::{
-    get_pending_text, pause_resume_enabled, pause_resume_label, transfer_menu_text, TrayAction,
-    TrayInterface,
+    get_pending_text, pause_resume_enabled, pause_resume_label, tooltip_title, transfer_menu_text,
+    TrayAction, TrayInterface,
 };
-use crate::state::{CurrentTransfer, SyncState};
+use crate::state::{CurrentTransfer, SyncReason, SyncState};
 use std::sync::{Arc, OnceLock, RwLock};
 use tauri::{
     image::Image,
@@ -92,6 +92,7 @@ struct MenuState {
     login_state: Option<bool>,
     status_text: String,
     sync_state: SyncState,
+    reason: Option<SyncReason>,
     pending_count: u32,
     /// Animation frame for loading indicators (0, 1, 2)
     animation_frame: u8,
@@ -99,6 +100,27 @@ struct MenuState {
     current_transfer_text: Option<String>,
     /// Pre-formatted time of the last successful sync (None = unknown)
     last_synced_text: Option<String>,
+}
+
+impl MenuState {
+    fn pending_text(&self) -> String {
+        get_pending_text(
+            self.sync_state,
+            self.reason,
+            self.pending_count,
+            self.animation_frame,
+            self.last_synced_text.as_deref(),
+        )
+    }
+
+    fn tooltip(&self, pending_text: &str) -> String {
+        let title = tooltip_title(self.sync_state, self.pending_count);
+        if self.sync_state.is_error() {
+            format!("{title}\n{pending_text}")
+        } else {
+            title
+        }
+    }
 }
 
 /// Stored menu item references for in-place updates
@@ -123,16 +145,7 @@ impl MacOsTray {
     fn rebuild_menu(&self) {
         let state = self.state.read().unwrap();
 
-        if let Ok((menu, items)) = build_menu(
-            &self.app,
-            &state.status_text,
-            state.sync_state,
-            state.pending_count,
-            state.animation_frame,
-            state.login_state,
-            state.current_transfer_text.as_deref(),
-            state.last_synced_text.as_deref(),
-        ) {
+        if let Ok((menu, items)) = build_menu(&self.app, &state) {
             let _ = self.tray.set_menu(Some(menu));
             *self.menu_items.write().unwrap() = items;
         }
@@ -140,22 +153,21 @@ impl MacOsTray {
 }
 
 impl TrayInterface for MacOsTray {
-    fn update_icon(&self, state: SyncState, animation_frame: u8) {
-        let (needs_menu_update, needs_icon_update) = {
+    fn update_icon(&self, state: SyncState, reason: Option<SyncReason>, animation_frame: u8) {
+        let (needs_menu_update, needs_icon_update, needs_tooltip_update) = {
             let mut menu_state = self.state.write().unwrap();
             let state_changed = menu_state.sync_state != state;
+            let reason_changed = menu_state.reason != reason;
             let frame_changed = menu_state.animation_frame != animation_frame;
 
-            if state_changed {
-                menu_state.sync_state = state;
-            }
-            if frame_changed {
-                menu_state.animation_frame = animation_frame;
-            }
+            menu_state.sync_state = state;
+            menu_state.reason = reason;
+            menu_state.animation_frame = animation_frame;
 
             // Determine if we need to update the menu text
             // (state changes also update the pause/resume item label)
             let needs_menu = state_changed
+                || reason_changed
                 || (frame_changed
                     && (state == SyncState::Scanning || state == SyncState::Starting));
 
@@ -167,22 +179,21 @@ impl TrayInterface for MacOsTray {
                 || state == SyncState::Syncing;
             let needs_icon = state_changed || (is_animating && frame_changed);
 
-            (needs_menu, needs_icon)
+            (needs_menu, needs_icon, state_changed || reason_changed)
         };
 
         if needs_menu_update {
             // Update pending count display (may have animated dots)
             let state_read = self.state.read().unwrap();
-            let pending_text = get_pending_text(
-                state_read.sync_state,
-                state_read.pending_count,
-                animation_frame,
-                state_read.last_synced_text.as_deref(),
-            );
+            let pending_text = state_read.pending_text();
+            let tooltip = needs_tooltip_update.then(|| state_read.tooltip(&pending_text));
             let pause_label = pause_resume_label(state_read.sync_state);
             let pause_enabled = pause_resume_enabled(state_read.sync_state, state_read.login_state);
             drop(state_read);
 
+            if let Some(tooltip) = tooltip {
+                let _ = self.tray.set_tooltip(Some(&tooltip));
+            }
             let items = self.menu_items.read().unwrap();
             let _ = items.pending_item.set_text(&pending_text);
             // Keep the pause/resume item in sync with the state
@@ -211,19 +222,6 @@ impl TrayInterface for MacOsTray {
             }
         }
 
-        // Update tooltip with current status
-        let state = self.state.read().unwrap();
-        let tooltip = if state.pending_count > 0 {
-            if state.pending_count == 1 {
-                rust_i18n::t!("tooltip.syncing_file").to_string()
-            } else {
-                rust_i18n::t!("tooltip.syncing_files", count = state.pending_count).to_string()
-            }
-        } else {
-            rust_i18n::t!("tooltip.status", status = text).to_string()
-        };
-        let _ = self.tray.set_tooltip(Some(&tooltip));
-
         // Update menu item text in-place (doesn't close menu)
         let items = self.menu_items.read().unwrap();
         let _ = items
@@ -243,25 +241,12 @@ impl TrayInterface for MacOsTray {
 
         // Update tooltip with current status (updates in real-time, even with menu open)
         let state = self.state.read().unwrap();
-        let tooltip = if count > 0 {
-            if count == 1 {
-                rust_i18n::t!("tooltip.syncing_file").to_string()
-            } else {
-                rust_i18n::t!("tooltip.syncing_files", count = count).to_string()
-            }
-        } else {
-            rust_i18n::t!("tooltip.status", status = &state.status_text).to_string()
-        };
+        let pending_text = state.pending_text();
+        let tooltip = state.tooltip(&pending_text);
+        drop(state);
         let _ = self.tray.set_tooltip(Some(&tooltip));
 
         // Update menu item text in-place (doesn't close menu)
-        let pending_text = get_pending_text(
-            state.sync_state,
-            count,
-            state.animation_frame,
-            state.last_synced_text.as_deref(),
-        );
-        drop(state);
         let items = self.menu_items.read().unwrap();
         let _ = items.pending_item.set_text(&pending_text);
     }
@@ -314,50 +299,39 @@ impl TrayInterface for MacOsTray {
         }
 
         // The time is shown in the pending line while synced; refresh it
-        let state = self.state.read().unwrap();
-        let pending_text = get_pending_text(
-            state.sync_state,
-            state.pending_count,
-            state.animation_frame,
-            state.last_synced_text.as_deref(),
-        );
-        drop(state);
+        let pending_text = self.state.read().unwrap().pending_text();
         let items = self.menu_items.read().unwrap();
         let _ = items.pending_item.set_text(&pending_text);
     }
 }
 
 /// Build the tray menu with current state
-#[allow(clippy::too_many_arguments)]
 fn build_menu(
     app: &AppHandle,
-    status_text: &str,
-    sync_state: SyncState,
-    pending_count: u32,
-    animation_frame: u8,
-    login_state: Option<bool>,
-    current_transfer_text: Option<&str>,
-    last_synced_text: Option<&str>,
+    state: &MenuState,
 ) -> Result<(Menu<tauri::Wry>, MenuItems), Box<dyn std::error::Error>> {
     let mut builder = MenuBuilder::new(app);
+    let sync_state = state.sync_state;
+    let login_state = state.login_state;
 
     // Status (disabled, just for display)
-    let status_item =
-        MenuItemBuilder::with_id("status", rust_i18n::t!("menu.status", status = status_text))
-            .enabled(false)
-            .build(app)?;
+    let status_item = MenuItemBuilder::with_id(
+        "status",
+        rust_i18n::t!("menu.status", status = &state.status_text),
+    )
+    .enabled(false)
+    .build(app)?;
     builder = builder.item(&status_item);
 
     // Pending file count (always present)
-    let pending_text =
-        get_pending_text(sync_state, pending_count, animation_frame, last_synced_text);
+    let pending_text = state.pending_text();
     let pending_item = MenuItemBuilder::with_id("pending_count", &pending_text)
         .enabled(false)
         .build(app)?;
     builder = builder.item(&pending_item);
 
     // Current transfer (always present so live updates never replace an open menu)
-    let transfer_text = transfer_menu_text(current_transfer_text);
+    let transfer_text = transfer_menu_text(state.current_transfer_text.as_deref());
     let transfer_item = MenuItemBuilder::with_id("current_transfer", &transfer_text)
         .enabled(false)
         .build(app)?;
@@ -456,6 +430,7 @@ pub fn create_tray(
         login_state: None, // Starting state - unknown login status
         status_text: initial_status.clone(),
         sync_state: SyncState::Starting,
+        reason: None,
         pending_count: 0,
         animation_frame: 0,
         current_transfer_text: None,
@@ -463,16 +438,7 @@ pub fn create_tray(
     };
 
     // Build initial menu
-    let (menu, menu_items) = build_menu(
-        app,
-        &initial_state.status_text,
-        initial_state.sync_state,
-        initial_state.pending_count,
-        initial_state.animation_frame,
-        initial_state.login_state,
-        initial_state.current_transfer_text.as_deref(),
-        initial_state.last_synced_text.as_deref(),
-    )?;
+    let (menu, menu_items) = build_menu(app, &initial_state)?;
 
     // Create tray icon with our custom monochrome icon
     let mut builder = TrayIconBuilder::new()

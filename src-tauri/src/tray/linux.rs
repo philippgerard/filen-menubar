@@ -1,10 +1,10 @@
 //! Linux tray implementation using ksni for native KDE/freedesktop StatusNotifierItem support
 
 use super::{
-    get_pending_text, pause_resume_enabled, pause_resume_label, transfer_menu_text, TrayAction,
-    TrayInterface,
+    get_pending_text, pause_resume_enabled, pause_resume_label, tooltip_title, transfer_menu_text,
+    TrayAction, TrayInterface,
 };
-use crate::state::{CurrentTransfer, SyncState};
+use crate::state::{CurrentTransfer, SyncReason, SyncState};
 use ksni::{Tray, TrayMethods};
 use std::sync::{Arc, RwLock};
 use tokio::sync::mpsc;
@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 /// Shared state for the Linux tray
 struct LinuxTrayState {
     sync_state: SyncState,
+    reason: Option<SyncReason>,
     status_text: String,
     pending_count: u32,
     /// Animation frame for loading indicators (0, 1, 2)
@@ -44,15 +45,16 @@ impl LinuxTray {
 }
 
 impl TrayInterface for LinuxTray {
-    fn update_icon(&self, state: SyncState, animation_frame: u8) {
+    fn update_icon(&self, state: SyncState, reason: Option<SyncReason>, animation_frame: u8) {
         // Every trigger_update() is a D-Bus round trip, so only fire one when
         // something visible changed. The theme icon ignores the animation
         // frame; on Linux the frame only drives the animated dots in the
         // menu's pending line, which appear during Scanning/Starting.
         let changed = if let Ok(mut s) = self.state.write() {
-            let state_changed = s.sync_state != state;
+            let state_changed = s.sync_state != state || s.reason != reason;
             let frame_changed = s.animation_frame != animation_frame;
             s.sync_state = state;
+            s.reason = reason;
             s.animation_frame = animation_frame;
             let dots_animating = matches!(
                 state,
@@ -195,38 +197,16 @@ impl Tray for FilenTray {
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
-        let (status_text, sync_state, pending_count, animation_frame, last_synced) = self
-            .state
-            .read()
-            .map(|s| {
-                (
-                    s.status_text.clone(),
-                    s.sync_state,
-                    s.pending_count,
-                    s.animation_frame,
-                    s.last_synced_text.clone(),
-                )
-            })
-            .unwrap_or_else(|_| ("Unknown".to_string(), SyncState::Starting, 0, 0, None));
-
-        // Same wording as the macOS tooltip
-        let title = if pending_count > 0 {
-            if pending_count == 1 {
-                rust_i18n::t!("tooltip.syncing_file").to_string()
-            } else {
-                rust_i18n::t!("tooltip.syncing_files", count = pending_count).to_string()
-            }
-        } else {
-            rust_i18n::t!("tooltip.status", status = &status_text).to_string()
-        };
+        let state = self.state.read().unwrap_or_else(|err| err.into_inner());
 
         ksni::ToolTip {
-            title,
+            title: tooltip_title(state.sync_state, state.pending_count),
             description: get_pending_text(
-                sync_state,
-                pending_count,
-                animation_frame,
-                last_synced.as_deref(),
+                state.sync_state,
+                state.reason,
+                state.pending_count,
+                state.animation_frame,
+                state.last_synced_text.as_deref(),
             ),
             icon_name: String::new(),
             icon_pixmap: Vec::new(),
@@ -251,6 +231,7 @@ impl Tray for FilenTray {
         // Get pending count text using shared helper function
         let pending_text = get_pending_text(
             sync_state,
+            state.as_ref().and_then(|s| s.reason),
             pending_count,
             animation_frame,
             last_synced_text.as_deref(),
@@ -466,6 +447,7 @@ pub async fn create_tray(
 ) -> Result<Arc<dyn TrayInterface>, Box<dyn std::error::Error>> {
     let state = Arc::new(RwLock::new(LinuxTrayState {
         sync_state: SyncState::Starting,
+        reason: None,
         status_text: rust_i18n::t!("status.starting").to_string(),
         pending_count: 0,
         animation_frame: 0,
@@ -483,4 +465,36 @@ pub async fn create_tray(
     let handle = tray.spawn().await?;
 
     Ok(Arc::new(LinuxTray { state, handle }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_and_tooltip_follow_the_reason_while_the_status_stays_error() {
+        let state = Arc::new(RwLock::new(LinuxTrayState {
+            sync_state: SyncState::Error,
+            reason: None,
+            status_text: SyncState::Error.status_text(),
+            pending_count: 7,
+            animation_frame: 0,
+            login_state: Some(true),
+            current_transfer_text: None,
+            last_synced_text: None,
+            action_tx: mpsc::unbounded_channel().0,
+        }));
+        let tray = FilenTray {
+            state: state.clone(),
+        };
+        for reason in [SyncReason::PermissionDenied, SyncReason::StorageFull] {
+            state.write().unwrap().reason = Some(reason);
+            let menu = tray.menu();
+            let ksni::MenuItem::Standard(item) = &menu[1] else {
+                panic!("expected the sync detail row");
+            };
+            assert_eq!(item.label, reason.hint());
+            assert_eq!(tray.tool_tip().description, item.label);
+        }
+    }
 }
