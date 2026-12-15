@@ -1228,6 +1228,12 @@ impl CliManager {
     }
 }
 
+// Between fork and exec, a child can hold another test's writer lock or
+// keep its script open for writing (ETXTBSY). Acquire this before creating
+// executable fixtures in tests that launch real CLI or PTY processes.
+#[cfg(all(test, unix))]
+pub(crate) static PROCESS_TEST_LOCK: Mutex<()> = Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1327,6 +1333,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn orphaned_cli_keeps_writer_lock_until_its_exit() {
+        let _guard = super::PROCESS_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lock");
         let lock = CliManager::lock_writer(&path, true).unwrap();
@@ -1341,7 +1348,7 @@ mod tests {
             Err(crate::error::CliError::WriterBusy)
         ));
         child.kill().await.unwrap();
-        assert!(CliManager::lock_writer(&path, false).is_ok());
+        CliManager::lock_writer(&path, false).expect("writer lock still held after CLI exit");
     }
 
     #[cfg(unix)]
@@ -1459,6 +1466,7 @@ mod tests {
     async fn rust_watch_uses_json_and_drains_until_graceful_interrupt() {
         use std::os::unix::fs::PermissionsExt;
 
+        let _guard = super::PROCESS_TEST_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let command = temp.path().join("test-filen");
         let pair = temp.path().join("sync pairs.json");
@@ -1510,6 +1518,7 @@ while :; do sleep 1; done
     async fn rust_watch_keeps_the_terminal_diagnosis_after_both_pipes_close() {
         use std::os::unix::fs::PermissionsExt;
 
+        let _guard = super::PROCESS_TEST_LOCK.lock().await;
         for (stderr, code, expected, reason) in [
             (
                 r#"{"error":{"message":"connection reset by peer","kind":"failure","exitCode":1}}"#,
@@ -1591,6 +1600,7 @@ while :; do sleep 1; done
     #[cfg(unix)]
     #[tokio::test]
     async fn availability_accepts_only_the_pinned_bundled_version() {
+        let _guard = super::PROCESS_TEST_LOCK.lock().await;
         let expected_version = bundled_cli_version_output();
         let (_temp, runtime) = fake_version_cli(&expected_version);
         let manager = CliManager::new(AppState::new(), runtime);
@@ -1600,6 +1610,7 @@ while :; do sleep 1; done
     #[cfg(unix)]
     #[tokio::test]
     async fn availability_rejects_a_stock_classic_cli() {
+        let _guard = super::PROCESS_TEST_LOCK.lock().await;
         let (_temp, runtime) = fake_version_cli("Filen CLI v0.0.39");
         let manager = CliManager::new(AppState::new(), runtime);
         assert!(!manager.check_cli_once().await);
@@ -1610,6 +1621,7 @@ while :; do sleep 1; done
     async fn timed_out_version_probe_kills_the_helper() {
         use std::os::unix::fs::PermissionsExt;
 
+        let _guard = super::PROCESS_TEST_LOCK.lock().await;
         let temp = tempfile::tempdir().expect("create fake CLI directory");
         let command = temp.path().join("fake-node");
         let entrypoint = temp.path().join("filen-cli.cjs");
@@ -1711,6 +1723,7 @@ while :; do sleep 1; done
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_queued_after_start_prevents_a_late_process_launch() {
+        let _guard = super::PROCESS_TEST_LOCK.lock().await;
         let (_temp, manager, config, pairs_path) = fake_sync_manager(
             r#"mkdir -p "$3"
 printf '%s\n' "$$" >> "$3/pids"
@@ -1765,6 +1778,7 @@ while :; do sleep 1; done"#,
     #[cfg(unix)]
     #[tokio::test]
     async fn startup_start_captured_before_state_publication_cannot_override_pause() {
+        let _guard = super::PROCESS_TEST_LOCK.lock().await;
         let (_temp, manager, config, pairs_path) = fake_sync_manager(
             r#"mkdir -p "$3"
 printf '%s\n' "$$" >> "$3/pids"
@@ -1792,6 +1806,7 @@ while :; do sleep 1; done"#,
     #[cfg(unix)]
     #[tokio::test]
     async fn concurrent_starts_join_stale_monitors_and_leave_one_process() {
+        let _guard = super::PROCESS_TEST_LOCK.lock().await;
         let (_temp, manager, config, pairs_path) = fake_sync_manager(
             r#"mkdir -p "$3"
 printf '%s\n' "$$" >> "$3/pids"
@@ -1875,6 +1890,7 @@ while :; do sleep 1; done"#,
     #[cfg(unix)]
     #[tokio::test]
     async fn natural_child_exit_is_reaped_and_clears_running() {
+        let _guard = super::PROCESS_TEST_LOCK.lock().await;
         let (_temp, manager, config, pairs_path) = fake_sync_manager(
             r#"mkdir -p "$3"
 printf '%s\n' "$$" > "$3/pids"

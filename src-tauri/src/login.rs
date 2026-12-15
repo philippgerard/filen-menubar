@@ -1050,6 +1050,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pty_runner_completes_legacy_login_without_exposing_secrets_as_arguments() {
+        let _guard = crate::cli::PROCESS_TEST_LOCK.blocking_lock();
         let (_temp_dir, runtime) = fake_cli(
             r#"#!/bin/sh
 [ "$1" = "--disable-warning=DEP0169" ] || exit 41
@@ -1087,6 +1088,7 @@ IFS= read -r command
     #[cfg(unix)]
     #[test]
     fn rust_login_uses_the_isolated_identity_command_and_keyring_prompt() {
+        let _guard = crate::cli::PROCESS_TEST_LOCK.blocking_lock();
         let (_dir, fake) = fake_cli(
             r#"#!/bin/sh
 [ "$1" = "--skip-update" ] && [ "$2" = "--no-log-file" ] || exit 1
@@ -1121,6 +1123,7 @@ printf '✔ Saved credentials\n'
     #[cfg(unix)]
     #[test]
     fn pty_runner_pauses_for_two_factor_input_and_resumes() {
+        let _guard = crate::cli::PROCESS_TEST_LOCK.blocking_lock();
         let (_temp_dir, cli_info) = fake_cli(
             r#"#!/bin/sh
 printf 'Email: '

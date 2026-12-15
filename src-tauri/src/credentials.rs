@@ -230,6 +230,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn rust_session_requires_an_identity_from_the_active_helper() {
+        let _guard = crate::cli::PROCESS_TEST_LOCK.lock().await;
         let (_dir, credentials) = fake_rust(
             r#"
 [ "$*" = "--no-input --json whoami" ] || exit 1
@@ -263,6 +264,7 @@ echo '{"email":"user@example.invalid"}'
     #[cfg(unix)]
     #[tokio::test]
     async fn rust_logout_requires_confirmation_from_the_scoped_keyring() {
+        let _guard = crate::cli::PROCESS_TEST_LOCK.lock().await;
         let (_dir, credentials) = fake_rust(
             r#"
 [ "$*" = "--no-input --yes logout" ] || exit 1
